@@ -1,0 +1,14 @@
+# Python / tooling
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.claude/settings.local.json
+
+# Client data and generated output - never commit
+http_test/
+TB Output*/
+Internal Audit*/
+*.parquet
+*.xlsx
+*.csv.gz

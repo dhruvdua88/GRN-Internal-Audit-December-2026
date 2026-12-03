@@ -1,0 +1,535 @@
+;; =====================================================================
+;; DDCO Day Book CSV + Ledger Masters CSV export          (v14)
+;; TallyPrime Edit Log Release 7.1
+;;
+;; Load  : F1 Help > TDL & Add-On > F4 Manage Local TDLs > Yes > path of this file
+;;         (unload v13 first - both define the same menu items)
+;; Run   : Gateway of Tally > Alt+F2 set period (BOTH From and To) >
+;;         "DDCO Day Book CSV"  and  "DDCO Ledger Masters CSV"
+;;         Export screen: format ASCII (Comma Delimited), file name *.txt / *.csv
+;;
+;; What changed from v13 (columns unchanged, so the TB Builder reads it as before)
+;;  Ledger balances were tested formula by formula against a live Tally (Release 7.1):
+;;  - $TBalOpening / $TBalClosing / $OpeningBalance / $ClosingBalance are right for
+;;    balance-sheet ledgers. For income/expense ledgers in a period starting mid-year,
+;;    Tally treats them as period-only: Opening = 0 and the profit before From sits in
+;;    Profit & Loss A/c's opening. This matches Tally's own Trial Balance, and the export
+;;    keeps it.
+;;  - $ClosingBalance of Profit & Loss A/c also adds the CURRENT period's profit, so v13
+;;    counted that profit twice. v14: P&L A/c closing = Opening + Debits + Credits.
+;;  - $TBalDebits / $TBalCredits printed blank for most ledgers in v13. v14 uses
+;;    $DebitTotals / $CreditTotals, which follow the Alt+F2 period for every ledger.
+;;  - Every ledger row satisfies col 8 + col 9 + col 10 = col 11 (signed, -ve = Dr).
+;;  - The CONTROL line of the ledger list also carries Opening/Debit/Credit/Closing totals.
+;;
+;; Known limits (handled by the Tally TB Builder app, which ties every file to
+;; the CONTROL totals):
+;;  - ASCII export does not escape quotes or line breaks inside narrations and
+;;    names; anchor on the Voucher GUID when reading.
+;;  - Voucher count can print 0 on Release 7.1; count distinct GUIDs instead.
+;;
+;; IMPORTANT - export the ledger list for the SAME From/To period as the day
+;; book(s). For an Apr-Sep trial balance: day books Apr-Jun and Jul-Sep (or one
+;; Apr-Sep file) plus ONE ledger list From 1-Apr To 30-Sep. The app then checks,
+;; for every ledger, Opening + day book Debits - Credits = Tally's Closing.
+;; =====================================================================
+
+;; ---------------------------------------------------------------------
+;; DAY BOOK - one row per ledger line
+;; Columns : Voucher Date, Voucher Type, Voucher Number, Reference No,
+;;           Party Ledger, Narration, Voucher GUID, Ledger Name,
+;;           DrCr, Debit, Credit, Amount Base (signed, -ve = Dr),
+;;           Forex Text (e.g. GBP 523.00; no symbol = base currency), Line No
+;; Last row: CONTROL, Vouchers, n, Lines, n, Dr total, x, Cr total, y,
+;;           From, date, To, date, Company, name, Layout, v14
+;; Included: all voucher types. Excluded: cancelled and optional vouchers.
+;; ---------------------------------------------------------------------
+
+[#Menu: Gateway of Tally]
+    Add : Item : Before : @@locQuit : DDCO Day Book CSV : Call : DDCOExportDayBookCSV
+
+[Function: DDCOExportDayBookCSV]
+    Variable : SVExportFormat : String
+    00 : SET    : SVExportFormat : $$SysName:ASCII
+    10 : EXPORT : DDCODayBookCSV
+
+[System: Formula]
+    DDCOIncludeVch : (NOT $IsCancelled) AND (NOT $IsOptional)
+
+[Collection: DDCOAllVch]
+    Type   : Voucher
+    Fetch  : Date, VoucherTypeName, VoucherNumber, Reference, PartyLedgerName, Narration, GUID, IsCancelled, IsOptional
+    Fetch  : AllLedgerEntries.LedgerName, AllLedgerEntries.Amount, AllLedgerEntries.IsDeemedPositive
+    Filter : DDCOIncludeVch
+
+[Collection: DDCOVchLines]
+    Source Collection : DDCOAllVch
+    Walk    : AllLedgerEntries
+    Compute : VDate   : $..Date
+    Compute : VType   : $..VoucherTypeName
+    Compute : VNo     : $..VoucherNumber
+    Compute : VRef    : $..Reference
+    Compute : VParty  : $..PartyLedgerName
+    Compute : VNarr   : $..Narration
+    Compute : VGUID   : $..GUID
+    ;; a Walk collection with Compute exposes only computed fields to the report
+    Compute : LLedger : $LedgerName
+    Compute : LAmt    : $Amount
+    Compute : LIsDr   : $IsDeemedPositive
+
+;; v13: no "Variable : SVFromDate, SVToDate" here - the report uses the Alt+F2 period
+[Report: DDCODayBookCSV]
+    Form     : DDCODayBookCSV
+    Title    : "DDCO Day Book CSV"
+
+[Form: DDCODayBookCSV]
+    Part   : DDCOHdrPart, DDCODayBookCSV
+    Height : 100% Page
+    Width  : 100% Page
+
+[Part: DDCOHdrPart]
+    Line : DDCODayBookHdr
+
+[Part: DDCODayBookCSV]
+    Line   : DDCODayBookRow, DDCODayBookTrailer
+    Repeat : DDCODayBookRow : DDCOVchLines
+    Scroll : Vertical
+    Total  : DDCODebitFld, DDCOCreditFld
+
+[Line: DDCODayBookHdr]
+    Fields : DDCOH1, DDCOH2, DDCOH3, DDCOH4, DDCOH5, DDCOH6, DDCOH7
+    Fields : DDCOH8, DDCOH9, DDCOH10, DDCOH11, DDCOH12, DDCOH13, DDCOH14
+
+[Field: DDCOHdrBase]
+    Type   : String
+    Width  : 30
+
+[Field: DDCOH1]
+    Use    : DDCOHdrBase
+    Set as : "Voucher Date"
+
+[Field: DDCOH2]
+    Use    : DDCOHdrBase
+    Set as : "Voucher Type"
+
+[Field: DDCOH3]
+    Use    : DDCOHdrBase
+    Set as : "Voucher Number"
+
+[Field: DDCOH4]
+    Use    : DDCOHdrBase
+    Set as : "Reference No"
+
+[Field: DDCOH5]
+    Use    : DDCOHdrBase
+    Set as : "Party Ledger"
+
+[Field: DDCOH6]
+    Use    : DDCOHdrBase
+    Set as : "Narration"
+
+[Field: DDCOH7]
+    Use    : DDCOHdrBase
+    Set as : "Voucher GUID"
+
+[Field: DDCOH8]
+    Use    : DDCOHdrBase
+    Set as : "Ledger Name"
+
+[Field: DDCOH9]
+    Use    : DDCOHdrBase
+    Set as : "DrCr"
+
+[Field: DDCOH10]
+    Use    : DDCOHdrBase
+    Set as : "Debit"
+
+[Field: DDCOH11]
+    Use    : DDCOHdrBase
+    Set as : "Credit"
+
+[Field: DDCOH12]
+    Use    : DDCOHdrBase
+    Set as : "Amount Base Signed"
+
+[Field: DDCOH13]
+    Use    : DDCOHdrBase
+    Set as : "Forex Full Text"
+
+[Field: DDCOH14]
+    Use    : DDCOHdrBase
+    Set as : "Line No"
+
+[Line: DDCODayBookRow]
+    Fields : DDCODateFld, DDCOTypeFld, DDCONoFld, DDCORefFld, DDCOPartyFld, DDCONarrFld, DDCOGUIDFld
+    Fields : DDCOLedgerFld, DDCODrCrFld, DDCODebitFld, DDCOCreditFld, DDCOAmtBaseFld, DDCOForexFld, DDCOLineNoFld
+
+[Field: DDCOStrBase]
+    Type  : String
+    Width : 40
+
+[Field: DDCOAmtBase]
+    Type   : Amount
+    Format : "NoSymbol, NoComma, NoForex"
+    Width  : 20
+
+[Field: DDCODateFld]
+    Use    : DDCOStrBase
+    Set as : $$String:$VDate:UniversalDate
+
+[Field: DDCOTypeFld]
+    Use    : DDCOStrBase
+    Set as : $VType
+
+[Field: DDCONoFld]
+    Use    : DDCOStrBase
+    Set as : $VNo
+
+[Field: DDCORefFld]
+    Use    : DDCOStrBase
+    Set as : $VRef
+
+[Field: DDCOPartyFld]
+    Use    : DDCOStrBase
+    Set as : $VParty
+
+[Field: DDCONarrFld]
+    Use    : DDCOStrBase
+    Width  : 200
+    Set as : $VNarr
+
+[Field: DDCOGUIDFld]
+    Use    : DDCOStrBase
+    Set as : $VGUID
+
+[Field: DDCOLedgerFld]
+    Use    : DDCOStrBase
+    Set as : $LLedger
+
+;; side decided by the sign of the amount (negative = Debit)
+[Field: DDCODrCrFld]
+    Use    : DDCOStrBase
+    Width  : 4
+    Set as : If $$IsDr:$LAmt Then "Dr" Else "Cr"
+
+[Field: DDCODebitFld]
+    Use    : DDCOAmtBase
+    Set as : If $$IsDr:$LAmt Then $$Abs:$LAmt Else 0
+
+[Field: DDCOCreditFld]
+    Use    : DDCOAmtBase
+    Set as : If $$IsDr:$LAmt Then 0 Else $LAmt
+
+;; signed base amount as Tally stores it (-ve = Dr); sum per voucher = 0
+[Field: DDCOAmtBaseFld]
+    Use    : DDCOAmtBase
+    Set as : $LAmt
+
+;; e.g. "EUR 900.45"; blank symbol = base currency
+[Field: DDCOForexFld]
+    Type   : Amount
+    Format : "NoComma, Forex"
+    Width  : 40
+    Set as : $LAmt
+
+[Field: DDCOLineNoFld]
+    Type   : Number
+    Width  : 12
+    Set as : $$Line
+
+;; ---- control row ----
+[Line: DDCODayBookTrailer]
+    Fields : DDCOT1, DDCOT2, DDCOT2N, DDCOT3, DDCOT3N, DDCOT4L, DDCOT4, DDCOT5L, DDCOT5
+    Fields : DDCOPFromL, DDCOPFrom, DDCOPToL, DDCOPTo, DDCOCoL, DDCOCo, DDCOVerL, DDCOVer
+
+[Field: DDCOT1]
+    Use    : DDCOStrBase
+    Set as : "CONTROL"
+
+[Field: DDCOT2]
+    Use    : DDCOStrBase
+    Set as : "Vouchers"
+
+[Field: DDCOT2N]
+    Type   : Number
+    Width  : 12
+    Set as : $$NumItems:DDCOAllVch
+
+[Field: DDCOT3]
+    Use    : DDCOStrBase
+    Set as : "Lines"
+
+[Field: DDCOT3N]
+    Type   : Number
+    Width  : 12
+    Set as : $$NumItems:DDCOVchLines
+
+[Field: DDCOT4L]
+    Use    : DDCOStrBase
+    Set as : "Dr total"
+
+[Field: DDCOT5L]
+    Use    : DDCOStrBase
+    Set as : "Cr total"
+
+[Field: DDCOT4]
+    Use    : DDCOAmtBase
+    Width  : 24
+    Set as : $$Total:DDCODebitFld
+
+[Field: DDCOT5]
+    Use    : DDCOAmtBase
+    Width  : 24
+    Set as : $$Total:DDCOCreditFld
+
+;; ---- period / company / version, shared by both exports ----
+[Field: DDCOPFromL]
+    Use    : DDCOStrBase
+    Set as : "From"
+
+[Field: DDCOPFrom]
+    Use    : DDCOStrBase
+    Set as : $$String:##SVFromDate:UniversalDate
+
+[Field: DDCOPToL]
+    Use    : DDCOStrBase
+    Set as : "To"
+
+[Field: DDCOPTo]
+    Use    : DDCOStrBase
+    Set as : $$String:##SVToDate:UniversalDate
+
+[Field: DDCOCoL]
+    Use    : DDCOStrBase
+    Set as : "Company"
+
+[Field: DDCOCo]
+    Use    : DDCOStrBase
+    Width  : 80
+    Set as : ##SVCurrentCompany
+
+[Field: DDCOVerL]
+    Use    : DDCOStrBase
+    Set as : "Layout"
+
+[Field: DDCOVer]
+    Use    : DDCOStrBase
+    Set as : "v14"
+
+;; =====================================================================
+;; LEDGER MASTERS - one row per ledger, balances for the Alt+F2 period
+;; Columns : 1 Ledger Name, 2 Parent Group, 3 Primary Group, 4 Currency,
+;;           5 Bill-wise, 6 Opening at From, 7 Closing at To,
+;;           8 Opening, 9 Debits (-ve), 10 Credits, 11 Closing, 12 Ledger GUID
+;;           (6 = 8 and 7 = 11; both kept so older readers still work)
+;; All amounts signed: negative = Dr.  8 + 9 + 10 = 11 for every ledger.
+;; Last row: CONTROL, Ledgers, n, From, date, To, date, Company, name, Layout, v14,
+;;           Opening total, x, Debit total, x, Credit total, x, Closing total, x
+;;           (Opening/Closing totals are not 0 when Tally shows a 'Difference in opening
+;;           balances'; Debit + Credit totals differ only by unadjusted forex)
+;; =====================================================================
+
+[#Menu: Gateway of Tally]
+    Add : Item : Before : @@locQuit : DDCO Ledger Masters CSV : Call : DDCOExportLedgerCSV
+
+[Function: DDCOExportLedgerCSV]
+    Variable : SVExportFormat : String
+    00 : SET    : SVExportFormat : $$SysName:ASCII
+    10 : EXPORT : DDCOLedgerCSV
+
+;; v14: plain ledger methods, which follow the Alt+F2 period (see notes at the top).
+;; Profit & Loss A/c is the only ledger directly under Primary.
+[Collection: DDCOLedgers]
+    Type    : Ledger
+    Fetch   : Name, Parent, CurrencyName, OpeningBalance, ClosingBalance, IsBillWiseOn, GUID
+    Fetch   : DebitTotals, CreditTotals
+    Compute : LName    : $Name
+    Compute : LParent  : $Parent
+    Compute : LPrimary : $_PrimaryGroup
+    Compute : LCurr    : $CurrencyName
+    Compute : LBW      : $IsBillWiseOn
+    Compute : LGUID    : $GUID
+    Compute : LPOp     : $OpeningBalance
+    Compute : LPDr     : $DebitTotals
+    Compute : LPCr     : $CreditTotals
+    Compute : LPCl     : If $$IsEqual:$Parent:$$SysName:Primary Then $OpeningBalance + $DebitTotals + $CreditTotals Else $ClosingBalance
+
+;; v13: no report-level Variable declaration (see note at the top)
+[Report: DDCOLedgerCSV]
+    Form     : DDCOLedgerCSV
+    Title    : "DDCO Ledger Masters CSV"
+
+[Form: DDCOLedgerCSV]
+    Part   : DDCOLedHdrPart, DDCOLedgerCSV
+    Height : 100% Page
+    Width  : 100% Page
+
+[Part: DDCOLedHdrPart]
+    Line : DDCOLedHdr
+
+[Part: DDCOLedgerCSV]
+    Line   : DDCOLedRow, DDCOLedTrailer
+    Repeat : DDCOLedRow : DDCOLedgers
+    Scroll : Vertical
+    Total  : DDCOLedPOp, DDCOLedPDr, DDCOLedPCr, DDCOLedPCl
+
+[Line: DDCOLedHdr]
+    Fields : DDCOLH1, DDCOLH2, DDCOLH3, DDCOLH4, DDCOLH5, DDCOLH6
+    Fields : DDCOLH7, DDCOLH8, DDCOLH9, DDCOLH10, DDCOLH11, DDCOLH12
+
+[Field: DDCOLH1]
+    Use    : DDCOHdrBase
+    Set as : "Ledger Name"
+
+[Field: DDCOLH2]
+    Use    : DDCOHdrBase
+    Set as : "Parent Group"
+
+[Field: DDCOLH3]
+    Use    : DDCOHdrBase
+    Set as : "Primary Group"
+
+[Field: DDCOLH4]
+    Use    : DDCOHdrBase
+    Set as : "Currency"
+
+[Field: DDCOLH5]
+    Use    : DDCOHdrBase
+    Set as : "Bill-wise"
+
+[Field: DDCOLH6]
+    Use    : DDCOHdrBase
+    Set as : "Opening at From (-ve = Dr)"
+
+[Field: DDCOLH7]
+    Use    : DDCOHdrBase
+    Set as : "Closing at To (-ve = Dr)"
+
+[Field: DDCOLH8]
+    Use    : DDCOHdrBase
+    Set as : "Opening"
+
+[Field: DDCOLH9]
+    Use    : DDCOHdrBase
+    Set as : "Debits"
+
+[Field: DDCOLH10]
+    Use    : DDCOHdrBase
+    Set as : "Credits"
+
+[Field: DDCOLH11]
+    Use    : DDCOHdrBase
+    Set as : "Closing"
+
+[Field: DDCOLH12]
+    Use    : DDCOHdrBase
+    Set as : "Ledger GUID"
+
+[Line: DDCOLedRow]
+    Fields : DDCOLedName, DDCOLedParent, DDCOLedPrimary, DDCOLedCurr, DDCOLedBW, DDCOLedOp, DDCOLedCl
+    Fields : DDCOLedPOp, DDCOLedPDr, DDCOLedPCr, DDCOLedPCl, DDCOLedGUID
+
+[Field: DDCOLedName]
+    Use    : DDCOStrBase
+    Width  : 80
+    Set as : $LName
+
+[Field: DDCOLedParent]
+    Use    : DDCOStrBase
+    Set as : $LParent
+
+[Field: DDCOLedPrimary]
+    Use    : DDCOStrBase
+    Set as : $LPrimary
+
+[Field: DDCOLedCurr]
+    Use    : DDCOStrBase
+    Width  : 10
+    Set as : $LCurr
+
+[Field: DDCOLedBW]
+    Use    : DDCOStrBase
+    Width  : 5
+    Set as : If $LBW Then "Yes" Else "No"
+
+[Field: DDCOLedOp]
+    Use    : DDCOAmtBase
+    Set as : $LPOp
+
+[Field: DDCOLedCl]
+    Use    : DDCOAmtBase
+    Set as : $LPCl
+
+[Field: DDCOLedPOp]
+    Use    : DDCOAmtBase
+    Set as : $LPOp
+
+[Field: DDCOLedPDr]
+    Use    : DDCOAmtBase
+    Set as : $LPDr
+
+[Field: DDCOLedPCr]
+    Use    : DDCOAmtBase
+    Set as : $LPCr
+
+[Field: DDCOLedPCl]
+    Use    : DDCOAmtBase
+    Set as : $LPCl
+
+[Field: DDCOLedGUID]
+    Use    : DDCOStrBase
+    Set as : $LGUID
+
+[Line: DDCOLedTrailer]
+    Fields : DDCOLT1, DDCOLT2, DDCOLT2N, DDCOPFromL, DDCOPFrom, DDCOPToL, DDCOPTo
+    Fields : DDCOCoL, DDCOCo, DDCOVerL, DDCOVer
+    Fields : DDCOLTOpL, DDCOLTOp, DDCOLTDrL, DDCOLTDr, DDCOLTCrL, DDCOLTCr, DDCOLTClL, DDCOLTCl
+
+[Field: DDCOLT1]
+    Use    : DDCOStrBase
+    Set as : "CONTROL"
+
+[Field: DDCOLT2]
+    Use    : DDCOStrBase
+    Set as : "Ledgers"
+
+[Field: DDCOLT2N]
+    Type   : Number
+    Width  : 12
+    Set as : $$NumItems:DDCOLedgers
+
+[Field: DDCOLTOpL]
+    Use    : DDCOStrBase
+    Set as : "Opening total"
+
+[Field: DDCOLTOp]
+    Use    : DDCOAmtBase
+    Width  : 24
+    Set as : $$Total:DDCOLedPOp
+
+[Field: DDCOLTDrL]
+    Use    : DDCOStrBase
+    Set as : "Debit total"
+
+[Field: DDCOLTDr]
+    Use    : DDCOAmtBase
+    Width  : 24
+    Set as : $$Total:DDCOLedPDr
+
+[Field: DDCOLTCrL]
+    Use    : DDCOStrBase
+    Set as : "Credit total"
+
+[Field: DDCOLTCr]
+    Use    : DDCOAmtBase
+    Width  : 24
+    Set as : $$Total:DDCOLedPCr
+
+[Field: DDCOLTClL]
+    Use    : DDCOStrBase
+    Set as : "Closing total"
+
+[Field: DDCOLTCl]
+    Use    : DDCOAmtBase
+    Width  : 24
+    Set as : $$Total:DDCOLedPCl

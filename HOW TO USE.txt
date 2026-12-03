@@ -1,0 +1,65 @@
+TALLY TB BUILDER - how to use
+=============================
+
+1. Double-click "Start Tally TB Builder.bat".
+   (The first time it installs itself - about 2 minutes, needs internet. After that it opens in seconds.)
+
+2. Pick a tab:
+   - DAY BOOK EXPORT  : drag in the Tally day book .txt files -> press "Export Day Books".
+                        You get a CSV (Excel / Power BI), a Parquet file (SQL) and an Excel summary.
+   - TRIAL BALANCE    : drag in the day book AND ledger list .txt files -> press "Build Trial Balance".
+   - INTERNAL AUDIT   : drag in the "TB Output - ..." folder made by the Trial Balance tab -> press
+                        "Build Internal Audit Report". You get the IA report (Top findings, Summary,
+                        Findings, one sheet per finding) and a booking-wise profit workbook.
+                        Start at "Top findings". New to audit? Open "Understand each check": each
+                        check is taught by questions, with the answers folded away (click + to open).
+                        A period shorter than a month still works, but the report says which checks
+                        had nothing to test (for example month-end entries) and that cancellations
+                        and credit notes may simply fall outside the period.
+                        Period to audit: the tab shows the first and last date the files hold. Keep
+                        "Whole file", pick a month from the list, or type your own From / To dates
+                        (05-Sep-2026 or 05-09-2026). Closing balances are then as at the To date.
+
+3. Read the coloured results:
+   GREEN  = all good.
+   YELLOW = output produced, but look at the item (click it to see details).
+   RED    = something is wrong with the files. NOTHING is produced until it is fixed.
+
+4. Press "Open Excel" / "Open output folder". The output folder is created next to the files you dropped.
+
+5. Stuck? Click "Help" in the app, or send the "Control Checks" sheet to Dhruv.
+
+
+Exporting from Tally (once per company)
+---------------------------------------
+- Load the TDL in "tally\DDCO_DayBookCSV_v14.tdl" (F1 Help > TDL & Add-On > F4 Manage Local TDLs).
+- Gateway of Tally > Alt+F2 > set From AND To dates.
+- Run "DDCO Day Book CSV" and "DDCO Ledger Masters CSV", format ASCII (Comma Delimited).
+- For a trial balance, the ledger list must cover the same period as the day books
+  (e.g. From 1-Apr To 30-Sep). Then every ledger's closing is checked against Tally.
+
+
+For the administrator
+---------------------
+- New subsidiary: works automatically. To give it a name and currency, add its company ID
+  (shown in the file list) to subsidiaries.yaml.
+- Internal Audit checks, texts and limits: ia_config\ia_checks.sql, ia_config\checks.csv, ia_config\thresholds.csv
+  Teaching guide ("Understand each check"): ia_config\check_guide.json - every check with a query needs an entry.
+  A new check goes at the END of checks.csv, so the finding numbers (F01, F02 ...) of the others never change.
+  In checks.csv, amount_basis = balance marks a check whose amount is a closing balance, not an amount of the period.
+- Tests: .venv\Scripts\python -m pytest -q
+- Repair: delete the .venv folder and double-click the .bat again.
+
+
+Optional - ledger list straight from Tally on a PC with Python (no TDL, no Alt+F2)
+------------------------------------------------------------------
+Tally must be open with the company loaded, and F1 > Settings > Connectivity set to act as
+Server (port 9000). Then in this folder:
+
+    .venv\Scripts\python tally_http.py ledgers --from 1-Sep-2026 --to 30-Sep-2026 --out tally
+
+It writes "Ledgers <company> <from> to <to>.txt" in the same layout as the TDL export; drop it
+in the Trial Balance tab with the day books. Every ledger is checked Opening - Debits + Credits
+= Closing before the file is written, and the run stops if Tally did not use the period asked for.
+Note: it changes Tally's current period (as Alt+F2 would).
+Educational (unlicensed) Tally only allows dates on the 1st, 2nd or 31st - the tool says so.

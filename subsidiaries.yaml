@@ -1,0 +1,30 @@
+# Group subsidiaries known to the Tally TB Builder.
+#
+# The app recognises a company from the Tally company ID inside the export files
+# (the app shows it when it meets a new one). To add a subsidiary, copy a block,
+# paste the ID, and set the name and base currency.
+#
+# ledger_aliases (optional): if a day book uses a ledger name that is not in the
+# ledger list, map it here:   "Name in day book": "Name in ledger list"
+#
+# audit_entity (optional): the company's audit code (DMCC, INC or AMAN), used by the Internal Audit tab to pick
+# its limits (ia_config/thresholds.csv) and country checks. Without it the DEFAULT limits are used.
+
+companies:
+  "59b9cb5c-0f2d-44f7-b12d-6a2dfb6d7be6":
+    name: DMC
+    audit_entity: DMCC
+    currency: AED
+    ledger_aliases: {}
+
+  "3b0e53f1-d9bc-4751-982d-8f6e7baf6620":
+    name: GRN INC
+    audit_entity: INC
+    currency: USD
+    ledger_aliases: {}
+
+  "2aea17d5-b099-4821-b5a0-aa7a9b54e4a2":
+    name: Aman
+    audit_entity: AMAN
+    currency: INR
+    ledger_aliases: {}

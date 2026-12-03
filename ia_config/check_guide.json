@@ -1,0 +1,476 @@
+{
+  "_about": "Socratic guide for each check, shown in the IA report (sheet 'Understand each check' and at the top of each finding sheet). Each guide asks before it tells: the reader meets a question, thinks, then opens the answer (answers sit in collapsed rows; click + to reveal). Fields: puzzle (the opening question), ladder (question -> answer steps that build the rule), rule (the test in one sentence), example (a small case to try: setup, question, answer), innocent (could it be fine? -> answer), quiz (check yourself: question -> answer). {..} are filled with the company's limits.",
+
+  "BC1": {
+    "puzzle": "GRN buys a hotel stay from a supplier and sells the same stay to a travel agent. If a customer invoice stands in the books, what else must stand next to it?",
+    "ladder": [
+      ["Every booking has two sides. What are they in the books?", "A sale to the customer (Sales account, via the agent's ledger) and a purchase from the supplier (Purchase account, via the supplier's ledger)."],
+      ["How do we know a sale line and a purchase line belong to the same booking?", "By the reference in the narration: the BID number, else the GRN number (e.g. GRN-2609-1002). A line with neither is tied in through the customer invoice number it quotes (INV2627DMCC/...)."],
+      ["A supplier can cancel and refund in full by a debit note. If that happens and the customer is not credited, what does the booking look like when you add all its lines?", "Sales still standing, supplier cost close to nil. The booking shows almost pure profit."],
+      ["Is that profit real?", "Only if GRN is entitled to keep it (a non-refundable booking, or cancellation terms in GRN's favour). Otherwise GRN owes the customer a refund: a liability missing from the books."],
+      ["Why do we require the supplier side to be under 1% of sales, rather than exactly zero?", "To catch 'practically nothing left' while ignoring bookings where a real supplier cost remains (those are judged by the margin check BP2 instead)."]
+    ],
+    "rule": "List a booking when at least one customer invoice is still not credited, net sales are above {small_floor}, and the live supplier cost (excluding MST rebooking fees) is under 1% of net sales.",
+    "example": ["Booking GRN-2609-1002: invoice 500 to Agent A. No purchase line anywhere in the period.", "Is it listed? What should the accounts team check first?", "Yes: invoice not credited, sales 500 > {small_floor}, supplier cost 0 < 1% of 500. First check whether the purchase was booked in an earlier period (we only see {period}), then whether the stay was cancelled with the supplier."],
+    "innocent": ["Could a listed booking be perfectly fine?", "Yes: the purchase may sit in another period (the invoice was raised now, the purchase earlier); or the stay was non-refundable and GRN keeps the money under its terms. Both need a note in the booking system."],
+    "quiz": [
+      ["A booking has sales 1,000 and a supplier cost of 70 left. Is it listed here? Why not?", "No. 70 is 7% of sales, above the 1% cut-off. It is a high-margin booking and is judged by BP2."],
+      ["Why are MST Travel rebooking fees left out of the supplier cost?", "They are a fee for rebooking, not the hotel stay itself. Counting them would hide a booking whose real supplier side was cancelled."]
+    ]
+  },
+
+  "BC2": {
+    "puzzle": "BC1 asked: did we sell something we did not buy? What is the mirror question, and why is it the more dangerous one for GRN?",
+    "ladder": [
+      ["What does a booking look like if the supplier was paid but no customer invoice stands?", "Supplier cost is live, sales are close to nil."],
+      ["Who bears the cost if nobody is ever billed?", "GRN. The stay was paid for and no one pays GRN back."],
+      ["What is the most common innocent cause?", "The customer invoice was raised in an earlier period, so this period's books only show the purchase side."],
+      ["Why count supplier bookings net of debit notes?", "A purchase reversed by a debit note is not live: only purchases still standing matter."]
+    ],
+    "rule": "List a booking when at least one supplier purchase is still not reversed, the live supplier cost is above {small_floor}, and net sales are under 1% of that cost.",
+    "example": ["Booking GRN-2609-2001: purchase 800 from Hotel Supplier, no sale in the period.", "Listed? What is your first question to the reservations team?", "Yes. First: was the customer invoice raised in an earlier period? If not: was the stay used, and why was it never billed?"],
+    "innocent": ["When is this harmless?", "The sale is in another period, or the booking was cancelled with the customer and the supplier refund is still to come (then a debit note is due)."],
+    "quiz": [
+      ["Purchase 800, debit note 800, no sale. Listed?", "No: the purchase was reversed, so there is no live supplier booking."],
+      ["Why is BC2 usually more urgent than BC1?", "BC1 may hide a refund owed; BC2 is money GRN has already spent and may never recover."]
+    ]
+  },
+
+  "BC3": {
+    "puzzle": "When a booking is cancelled properly, how many documents should you see, and on which sides?",
+    "ladder": [
+      ["A full cancellation: what goes to the customer, and what comes from the supplier?", "A credit note to the customer and a debit note to the supplier. Both sides unwind."],
+      ["If only the customer was credited, who carries the supplier cost?", "GRN: the customer got the money back but the supplier was never asked for it."],
+      ["If only the supplier gave a debit note, what happens to the customer side?", "The customer is still billed. Either a credit note is due, or GRN is keeping a cancellation charge that should be approved."],
+      ["Why do we leave out bookings already in BC1 or BC2?", "So no booking is counted twice: those are already listed with a sharper reason."]
+    ],
+    "rule": "List a booking when a cancellation shows on one side only: customer credited but supplier cost still live; customer partly refunded with nothing recovered; or only a credit note, or only a debit note, in the period (each above {small_floor}).",
+    "example": ["Booking GRN-2605-2501: credit note -290 to the customer; no purchase, sale or debit note in the period.", "Listed? What is the most likely story?", "Yes ('only a customer credit note'). The sale and purchase were in earlier months; check whether the supplier was also asked for the refund."],
+    "innocent": ["Could it be fine?", "Yes: the other half may be dated in another period, or the supplier's terms were non-refundable (then the loss is real but explained)."],
+    "quiz": [
+      ["Credit note to customer, purchase still live, sales now 0. Which reason will the detail show?", "'Customer cancelled, but supplier cost is still live'."],
+      ["Why is this check judged on values after netting, not on counting documents?", "A partly credited invoice or a partial debit note leaves value on a side; counting documents alone would mislabel it."]
+    ]
+  },
+
+  "BC4": {
+    "puzzle": "A supplier confirmation number identifies one stay at one hotel. What should you suspect if the same number appears on two different bookings?",
+    "ladder": [
+      ["Where is the supplier confirmation in the books?", "In the purchase voucher's reference, or as the last word of the purchase narration (e.g. '... GRN-2607-17791 BTS9RW')."],
+      ["Two bookings, one confirmation: name two ways that can happen.", "The same stay was bought (and paid) twice; or a booking was copied and the confirmation not updated."],
+      ["When is one confirmation on several bookings normal?", "A group booking split into one invoice per guest: different guests, same stay dates."],
+      ["Why do we only look at bookings that still have a live supplier cost?", "If all but one were cancelled, only one purchase is really paid: no duplicate."]
+    ],
+    "rule": "List purchases where one supplier confirmation is on two or more bookings that still carry a live supplier cost, unless it is a split group (each booking a different guest, all on the same check-in date).",
+    "example": ["Confirmation ABC123 on GRN-1 (Mr X, 07-Sep) and GRN-2 (Mr X, 07-Sep), both with live cost.", "Group booking or duplicate?", "Duplicate signal: same guest on two bookings. Ask the supplier whether two rooms were really booked."],
+    "innocent": ["Innocent reasons?", "Group bookings, or a supplier that reuses short confirmation codes. The detail column says which pattern was seen."],
+    "quiz": [
+      ["Three bookings, three different guests, one check-in date, one confirmation. Listed?", "No: that is a split group booking."],
+      ["Why are confirmations of 3 characters or fewer ignored?", "Too short to be unique; they would match by chance."]
+    ]
+  },
+
+  "BP1": {
+    "puzzle": "A travel business sells at cost plus a margin. If a booking ends with a loss, what must have happened to the price or the cost?",
+    "ladder": [
+      ["How is booking margin worked out?", "Sales + other booking income (fees, round-off) - supplier cost - other booking costs (discount, commission passed on, platform fees), all lines of the booking added."],
+      ["Name three ways a booking can turn into a loss.", "Sold below cost; a cost added later (discount, commission, a journal); or the supplier cost was booked in a different currency or amount than the sale."],
+      ["Booking.com commission passed on to the agent can push single bookings into loss even though Booking.com pays GRN commission monthly. Should each such booking be a finding?", "No: that is a pricing pattern, not a booking error. Those bookings are added up per customer into one line instead."],
+      ["Why do we flag costs passed by journal inside the booking?", "A journal is a manual entry: someone decided to add that cost. It needs a basis and an approver."]
+    ],
+    "rule": "List each booking with sales, a supplier cost and a margin below -0.50; bookings whose only reason for the loss is Booking.com commission passed on are summed into one line per customer.",
+    "example": ["Booking: sales 915.81, supplier cost -916.94, Round Off -1.36. Margin?", "Is the loss worth a question?", "Margin -2.49: sold slightly under cost. Small, but it shows the selling price was not set above cost. Ask who approved selling at a loss."],
+    "innocent": ["When is a loss acceptable?", "A deliberate price match for a key customer, or a rebooking where GRN absorbed the difference. It should still be approved and recorded."],
+    "quiz": [
+      ["Sales 100, supplier -90, Booking.com comm sharing -15. Listed booking by booking?", "No: without the commission the margin is +10, so it is a Booking.com pattern and goes into the customer total."],
+      ["Why is exchange difference not part of margin?", "It comes from rate movements between booking and payment, not from the pricing of the stay. It is shown separately."]
+    ]
+  },
+
+  "BP2": {
+    "puzzle": "If a business normally earns a few percent on each booking, what would a booking earning more than {high_margin}% suggest?",
+    "ladder": [
+      ["What is the usual margin in this business?", "Low single digits. Look at the 'Margin % of sales' on the Booking Profit workbook."],
+      ["Which side is more likely wrong when the margin is very high: sales or cost?", "Cost: the supplier cost is mostly missing or was reversed while the customer is still billed."],
+      ["Why do we leave out bookings where Round Off alone pushes the margin above the limit?", "Then the supplier cost is in the books; its other side went to Round Off, which RO1 lists."],
+      ["Why leave out bookings already in BC1?", "BC1 already lists 'billed, supplier under 1%'; counting them again would double the finding."]
+    ],
+    "rule": "List a booking with sales above {small_floor}, a supplier cost, and margin above {high_margin}% of sales (also above it without Round Off), unless it is already in BC1.",
+    "example": ["Sales 1,000, supplier cost -300, margin 700.", "Listed? What do you ask?", "Yes (70% > {high_margin}%). Ask whether part of the supplier cost was reversed by a debit note or never booked."],
+    "innocent": ["Can a high margin be genuine?", "Yes: a cancellation charge kept under GRN's terms, or a special contract rate. Both should be visible in the booking notes."],
+    "quiz": [
+      ["Sales 1,000, supplier cost 0. Which check lists it, BP2 or BC1?", "BC1 (supplier under 1%); BP2 leaves it out."],
+      ["Why use margin on sales and not markup on cost?", "Sales is the stable base; markup on a tiny remaining cost explodes and is hard to compare."]
+    ]
+  },
+
+  "BP3": {
+    "puzzle": "Every hotel sale and purchase belongs to a booking. What does it tell you if a sales or cost entry carries no booking reference at all?",
+    "ladder": [
+      ["How does the books link an entry to a booking?", "Through the BID / GRN number or the customer invoice number in the narration."],
+      ["If there is none, can the booking profit be complete?", "No: that income or cost sits outside every booking, so booking margins are wrong by that amount."],
+      ["Which entries are left out on purpose?", "Deposit discounts, bank and gateway charges, manual card charges and group platform / business-support charges: they are not booking-level by nature."]
+    ],
+    "rule": "List each line of 1 or more on a Sales, Direct income, Purchase or Direct expense ledger whose narration carries no BID, GRN or invoice reference, except the kinds left out by nature.",
+    "example": ["Online Booking INV2627DMCCCF/500 to SALES MISC 48.95, narration without GRN.", "Why is it listed and what should happen?", "Sales with no booking: ask which booking it belongs to and add the reference, or confirm it is non-booking income (then move it to the right ledger)."],
+    "innocent": ["Innocent reasons?", "Miscellaneous fees, incentives or adjustments that truly belong to no booking. They should then sit in a non-booking ledger."],
+    "quiz": [
+      ["A purchase line quotes INV2627DMCC/101 but no GRN. Is it listed?", "No: the invoice number links it to the booking of that invoice."],
+      ["Why does this matter for the Booking Profit workbook?", "Its 'Not linked to booking' sheet shows the same entries by ledger; they are missing from every booking's margin."]
+    ]
+  },
+
+  "BK1": {
+    "puzzle": "GRN passes part of Booking.com's commission to agents booking by booking, but Booking.com pays GRN its commission once a month. How would you check GRN is not giving away more than it receives?",
+    "ladder": [
+      ["Where is the commission passed on?", "Ledger 'Booking.com comm sharing' (a cost)."],
+      ["Where is the commission received?", "A 'Commission received - Booking.com' ledger, or a sales invoice to Booking.com for commission."],
+      ["What does the net of the two show?", "Whether GRN is earning or losing on the Booking.com channel in the period."]
+    ],
+    "rule": "Show the period's total on each Booking.com commission ledger (passed on and received) and any commission invoices to Booking.com; the sheet total is the net position, or only the amount passed on when nothing received is booked in the period (the detail line then says so).",
+    "example": ["Comm sharing -15,780 in the period; no commission received yet.", "Is that a loss?", "Not necessarily: receipts are monthly. Compare a full month of sharing with the month's commission received before concluding."],
+    "innocent": ["When is a negative net fine?", "When the period is shorter than Booking.com's settlement cycle (as with a few days of data)."],
+    "quiz": [
+      ["Why is this not judged booking by booking?", "Because the receipt is a monthly total and cannot be matched to single bookings."],
+      ["Which check lists bookings in loss only because of this commission?", "BP1, as one line per customer."]
+    ]
+  },
+
+  "NS1": {
+    "puzzle": "Invoices, credit notes and debit notes are numbered in sequence. Why would an auditor care about a gap in that sequence?",
+    "ladder": [
+      ["What could a missing invoice number mean?", "An invoice raised and deleted, raised outside the books, or a numbering error. All need an explanation."],
+      ["Why does the law care?", "Tax invoices must carry a consecutive serial number (GST Rule 46 in India; VAT rules similarly). Gaps are queried by tax officers."],
+      ["How do we find a gap?", "For each series (same prefix, e.g. INV2627DMCC/), take the lowest and highest number in the period and list every number in between that is not used."],
+      ["Which series are tested?", "Those whose prefix contains a '/' (INV2627DMCC/, CN/26-27/INTL/) with at least four vouchers in the period, taken voucher type by voucher type. Leading zeros are kept, so a missing number can be searched in Tally as shown."],
+      ["Why are purchase numbers (PUR/...) not tested?", "They are GRN's internal numbers, not tax documents."]
+    ],
+    "rule": "For each customer invoice, credit note and debit note series with 4 or more vouchers, list each run of numbers missing between the lowest and highest number of the period.",
+    "example": ["Series INV2627DMCC/: 103, 104, 106 present.", "What is listed?", "INV2627DMCC/105: 1 number missing."],
+    "innocent": ["When is a gap fine?", "The number was used for a voucher dated outside the period, or cancelled vouchers are kept in Tally as 'cancelled' (then they still show)."],
+    "quiz": [
+      ["Numbers 1 to 10 used except 4 to 6. How many lines?", "One line: '4 to 6, 3 numbers in a row missing'."],
+      ["Why can a short period show false gaps?", "A number in the range may belong to a voucher dated in another period; check the date of the missing number in Tally."]
+    ]
+  },
+
+  "NS2": {
+    "puzzle": "If two vouchers of the same type carry the same number, which one is the real one?",
+    "ladder": [
+      ["Why must a voucher number be unique within its type?", "It is how a document is found, matched to payment and reported to tax authorities."],
+      ["What could a duplicate mean?", "A voucher entered twice (double income or cost), or a numbering error."],
+      ["Why are blank numbers ignored?", "A blank is not a number; those are a different control (data entry)."]
+    ],
+    "rule": "List vouchers whose number appears more than once within the same voucher type.",
+    "example": ["Two Online Purchase vouchers both numbered PUR/2627/DMCC/10318.", "What do you check?", "Open both: same amount and party means a likely double entry; different content means a numbering clash to fix."],
+    "innocent": ["Innocent reason?", "Imported vouchers reusing the supplier's own reference as voucher number."],
+    "quiz": [
+      ["Journal 15 and Payment 15: listed?", "No: different voucher types."],
+      ["Why can a duplicate number inflate profit?", "If the duplicate is a sales voucher, the same sale is counted twice."]
+    ]
+  },
+
+  "SD1": {
+    "puzzle": "The narration of a booking carries the guest's check-in date. What would a check-in two years away from the audit period tell you?",
+    "ladder": [
+      ["Where is the check-in date?", "In the narration, as the first of the two stay dates: '07-SEP-2026 12-SEP-2026', '10-Jun-27,14-Jun-27', '09/Jul/26' or '9/16/2026' (month first). The check reads the first date it finds in one of these styles."],
+      ["A sale and its purchase both carry the stay dates. How many lines will one far-off booking give?", "Usually two: the sales invoice and the supplier purchase are tested separately. Count bookings, not lines."],
+      ["Why would a far-off date matter?", "A typing error in the date (wrong year), or income booked far ahead of the stay (cut-off: income in the wrong period)."],
+      ["What window is reasonable?", "From {sd1_back} months before the period to {sd1_ahead} months after it: bookings are made ahead, and late adjustments happen."]
+    ],
+    "rule": "List sales, purchases, credit and debit notes whose check-in date is earlier than {sd1_back} months before the period or later than {sd1_ahead} months after it.",
+    "example": ["Invoice in Sep-2026 with check-in 07-SEP-2028.", "Listed? Likely cause?", "Yes: probably a wrong year typed; confirm the stay date and correct the narration."],
+    "innocent": ["Innocent reason?", "A genuine long-lead booking (events, groups) or a very old booking being cleaned up."],
+    "quiz": [
+      ["Why not flag every check-in after the period?", "Most bookings are for future stays: that is normal in travel."],
+      ["A narration carries no date at all. Is the voucher tested?", "No. Only vouchers with a readable check-in date are tested; the result line says how many that was."]
+    ]
+  },
+
+  "JV1": {
+    "puzzle": "Journals are entries made by hand. Out of all large journals, which ones would you look at first, and why?",
+    "ladder": [
+      ["Why are journals riskier than invoices?", "No external document generates them; a person decides the accounts and the amount."],
+      ["What warning signs make a journal worth a second look?", "No narration (no explanation); posted to income or expense in the last three days of the month (results adjusted at month-end); a round amount, here a total that is an exact multiple of {journal_tenth} (an estimate, not a calculation)."],
+      ["Why not list every large journal?", "That is a population, not exceptions. We pick up to {journal_pick} that carry at least one warning sign: those with the most signs first, then the largest."],
+      ["Why leave out journals on staff advance / imprest ledgers?", "Management instruction: they are reviewed separately."]
+    ],
+    "rule": "From journals of {journal_min} or more, pick up to {journal_pick} with the most warning signs (no narration, month-end P&L posting, round amount), largest first.",
+    "example": ["Journal of 50,000 on the 30th to 'Commission expense', narration blank.", "How many warning signs?", "Three: month-end P&L, round amount (50,000), no narration. It is picked first."],
+    "innocent": ["Innocent reasons?", "Monthly accruals and provisions are often round and dated at month-end; they still need a working paper."],
+    "quiz": [
+      ["A journal of 4,999 with no narration: is it picked?", "No: below the {journal_min} limit (JV2 lists it as 'no narration')."],
+      ["Why is 'round amount' a sign of an estimate?", "Real transactions rarely land on exact thousands; estimates and plugs do."]
+    ]
+  },
+
+  "JV2": {
+    "puzzle": "If someone opens a journal a year from now, what tells them why it was made?",
+    "ladder": [
+      ["What is the narration for?", "The explanation and the trail to the supporting document."],
+      ["Why is a blank narration a control weakness?", "No one can review or approve what is not explained."],
+      ["Why is a journal with no party name not listed?", "Many journals have no party; that is normal."]
+    ],
+    "rule": "List every journal with an empty narration.",
+    "example": ["Journal J1: Office Rent Dr 300, Bank Cr 300, no narration.", "Listed?", "Yes: add the reason and the document reference."],
+    "innocent": ["Innocent reason?", "Rarely; at best the narration was typed elsewhere (e.g. only on one line). Still fix it."],
+    "quiz": [
+      ["Is a narration of '.' enough to pass?", "It passes the test as built (not blank), but a reviewer should still challenge it: the check cannot judge quality."],
+      ["Why does JV1 count 'no narration' as a warning sign too?", "Because a large unexplained journal is riskier than a small one."]
+    ]
+  },
+
+  "JV3": {
+    "puzzle": "Why would an auditor pay special attention to manual entries to income and expense in the last three days of a month?",
+    "ladder": [
+      ["What happens at month-end?", "Results are reported; pressure to meet targets is highest."],
+      ["Which entries can move the result?", "Journals to income or expense ledgers (P&L), not invoices."],
+      ["Why ignore small ones?", "Below one-tenth of the journal limit ({journal_tenth}) they cannot move the result materially."]
+    ],
+    "rule": "List journal lines of {journal_tenth} or more on P&L ledgers dated in the last three days of the month.",
+    "example": ["Journal on 30-Sep: Sales 2,000 Cr, Customer Dr 2,000.", "What do you ask?", "Why income was added by journal rather than an invoice, and whether it reverses next month."],
+    "innocent": ["Innocent reasons?", "Month-end accruals, provisions and reclassifications. They should have workings."],
+    "quiz": [
+      ["A payment voucher on 30-Sep to Rent: listed?", "No: only journals are tested."],
+      ["A journal on 28-Feb: is that in the last three days?", "Yes: the test uses the month's own last day (28th), so 26th to 28th count."]
+    ]
+  },
+
+  "JV4": {
+    "puzzle": "If the same amount is posted to the same ledger in two journals a few days apart, what are the two possible stories?",
+    "ladder": [
+      ["Story one?", "The entry was made twice by mistake (duplicate)."],
+      ["Story two?", "Two genuine, separate charges that happen to be equal (e.g. monthly fees)."],
+      ["How can the books tell them apart?", "By the narrations: if they quote different transaction references (IDs, order numbers, dates), they are separate and left out."],
+      ["Why also leave out pairs where the narration shows a charge split evenly?", "If the narration carries 2, 3, 4 or 5 times the amount, one charge was deliberately split."],
+      ["Which ledgers are not tested at all?", "Tax and bank or cash ledgers: the same tax amount or bank transfer often repeats for good reason. A ledger that is debited and credited to nil inside one journal is also ignored."]
+    ],
+    "rule": "List pairs of journals within 7 days with the same amount (at least {journal_tenth}) on the same ledger and booking, unless their narrations carry different references or show an even split.",
+    "example": ["J10 on 3-Sep and J14 on 5-Sep: Bank charges 120 each, both narrations 'bank charges'.", "Duplicate or not?", "Listed: same ledger, amount, within 7 days, no different references. Check the bank statement for two charges."],
+    "innocent": ["Innocent reason?", "Recurring equal charges with vague narrations. Better narrations prevent the listing."],
+    "quiz": [
+      ["Same amount, same ledger, 10 days apart: listed?", "No: outside the 7-day window."],
+      ["Narrations 'TXN 98765' and 'TXN 98766': listed?", "No: different transaction references."]
+    ]
+  },
+
+  "FX1": {
+    "puzzle": "On one day, most EUR entries are booked at about the same exchange rate. What would an entry at a rate far from the others tell you?",
+    "ladder": [
+      ["How do we know the 'usual' rate for a day?", "The median rate of all lines in that currency that day (at least 5 lines)."],
+      ["How far off is too far?", "More than {rate_tol}% from the median."],
+      ["What is the effect on the books if the rate is wrong?", "Income or cost is over- or under-stated by (foreign amount x rate gap); on party lines it later turns into an exchange gain or loss."],
+      ["The party ledger is named in one currency ('Expedia - USD') but the entry is tagged in another, and the rate used fits the ledger currency's usual rate. What is wrong?", "Only the currency tag: the amount in the books is right. The check sees this when the ledger name ends in a currency code and the rate is within {rate_tol}% of that currency's median rate for the whole period; the line is then shown with a nil amount."]
+    ],
+    "rule": "List vouchers where a foreign-currency line is booked more than {rate_tol}% away from that day's median rate, with the effect of the gap; leave out effects under {small_floor}.",
+    "example": ["Day's EUR median 4.30 AED; one invoice EUR 500 at 3.90.", "Effect?", "500 x (3.90 - 4.30) = -200 AED: income understated by 200 if 4.30 is right."],
+    "innocent": ["Innocent reasons?", "A contracted fixed rate, or a supplier billing at its own rate. Should be documented."],
+    "quiz": [
+      ["Only 3 GBP lines on a day: can GBP be tested that day?", "No: fewer than 5 lines, no reliable median."],
+      ["Why is a currency-tag-only item shown with a nil amount?", "The base-currency amount in the books is right; only the label needs correcting."]
+    ]
+  },
+
+  "FX2": {
+    "puzzle": "Realised exchange gain arises when a foreign invoice is settled. Why would revaluation entries on the last day of the month to 'Realised' exchange need a question?",
+    "ladder": [
+      ["What is the difference between realised and unrealised exchange?", "Realised: on settlement. Unrealised: revaluing open balances at month-end."],
+      ["What does a month-end forex adjustment voucher do?", "It revalues open party balances, which is unrealised in nature."],
+      ["Why does the label matter?", "Unrealised gains may reverse; reporting them as realised overstates the quality of profit and can differ for tax."]
+    ],
+    "rule": "List lines to 'Realised Exchange Gain/(Loss)' dated on the last day of a month in Forex Gain/Loss adjustment vouchers.",
+    "example": ["30-Sep Forex Gain/Loss Adjustment: Realised Exchange Gain Cr 5,000, other side customer ledgers.", "What do you ask?", "Whether these are revaluations of open balances (unrealised) and should go to an unrealised ledger."],
+    "innocent": ["Innocent reason?", "Settlements actually dated on the last day; those are ordinary vouchers and are not listed."],
+    "quiz": [
+      ["A Receipt on 30-Sep with a realised gain line: listed?", "No: only Forex Gain/Loss adjustment vouchers are tested."],
+      ["Why does a period with no month-end inside it show nothing here?", "The test needs entries dated on a month's last day."]
+    ]
+  },
+
+  "RO1": {
+    "puzzle": "Round Off should hold fractions of a unit. What does a round-off of 90 on one voucher tell you?",
+    "ladder": [
+      ["What is a normal round-off?", "Under one unit (less than {roundoff_max})."],
+      ["What can a large round-off hide?", "A wrong amount on one line, an exchange difference, or a plug to make the voucher balance."],
+      ["Why are customer invoices rounded under one unit of the billing currency not listed here?", "That is the system rounding the invoice total; RO2 reports it once in total."],
+      ["Why list large ones one by one and add up the rest?", "Above {roundoff_list_min} each deserves a look; between {roundoff_max} and {roundoff_list_min} they are reported as one total per voucher type."]
+    ],
+    "rule": "List vouchers whose Round Off is {roundoff_list_min} or more; add up those between {roundoff_max} and {roundoff_list_min} by voucher type.",
+    "example": ["Purchase with Round Off -90.99 (EUR -21.40).", "Is that rounding?", "No: 21 euros is not rounding. Check which line is wrong (supplier amount or rate)."],
+    "innocent": ["Innocent reason?", "A supplier invoice rounded to whole units of a weak currency (e.g. JPY), which looks large in base currency."],
+    "quiz": [
+      ["Round Off 0.40 on an invoice: listed?", "No: under {roundoff_max}."],
+      ["Why are staff advance vouchers removed before the small ones are added up?", "So no total carries a staff item that management asked not to report."]
+    ]
+  },
+
+  "RO2": {
+    "puzzle": "Each customer invoice is rounded to a whole unit of its currency and the difference goes to Round Off. Tiny each time; what happens over hundreds of invoices?",
+    "ladder": [
+      ["Where should the rounding go?", "Into sales: it is part of what the customer pays."],
+      ["Where does it go now?", "Round Off, outside sales and outside booking margins."],
+      ["Why report it per currency?", "Rounding happens in the billing currency; the total shows its size per currency."]
+    ],
+    "rule": "Add up Round Off on customer invoices and credit notes where the rounding is under one unit of the billing currency, one line per currency.",
+    "example": ["249 USD invoices rounded, total 426 AED to Round Off.", "Is that an error?", "Not an error but a classification: 426 AED of sales sits in Round Off. Decide whether to map rounding to sales."],
+    "innocent": ["Is this harmful?", "Not to total profit; it understates sales and booking margins slightly."],
+    "quiz": [
+      ["Round Off of USD 2 on an invoice: here or RO1?", "RO1: two units is more than rounding."],
+      ["Why can RO2 still matter if each item is tiny?", "Volume: a few cents over thousands of invoices adds up."]
+    ]
+  },
+
+  "OT1": {
+    "puzzle": "Ledgers named 'Suspense', 'Write off', 'Short & Excess', or a party called 'Test'. What do these ledgers have in common?",
+    "ladder": [
+      ["What is a suspense account for?", "Parking an amount whose right ledger is not yet known. It should be cleared quickly."],
+      ["Why are write-offs sensitive?", "They remove money owed or owing; they need approval."],
+      ["Why test parties?", "Test bookings in live books inflate or distort income and cost."],
+      ["Why list small entries as a total?", "One-by-one listing of tiny shorts and excess is noise; the total still shows the size."],
+      ["And if all the small entries on a ledger add up to less than the listing limit ({roundoff_list_min})?", "Then the line is left out: it is too small to report. Adding is done ignoring sign, so a debit and a credit cannot hide each other."],
+      ["Whose name is searched for the word 'test'?", "The party of the voucher. A balance left on a test party from an earlier period has no entry in this period: that is read from the trial balance by BS2."]
+    ],
+    "rule": "List entries on suspense, write-off, short & excess ledgers or 'test' parties of {roundoff_list_min} or more one by one (suspense and write-off always one by one); add the rest into one line per ledger, shown only when they add up, ignoring sign, to {roundoff_list_min} or more.",
+    "example": ["SHORT & EXCESS: two entries in the period, a debit of 6.87 and a credit of 1.00. Take the listing limit as 20.", "What is shown?", "Nothing. Both are under the limit, and together (6.87 + 1.00 = 7.87, ignoring sign) they are still under it. Had there been ten such entries adding up to 60, one 'Small entries' line would show the net and the debits and credits behind it."],
+    "innocent": ["Innocent reasons?", "Bank charges deducted short on receipts; tiny currency differences."],
+    "quiz": [
+      ["A suspense entry of 2: listed one by one?", "Yes: suspense is always listed individually."],
+      ["Why should suspense be nil at period end?", "Every amount should have reached its right ledger."]
+    ]
+  },
+
+  "OT2": {
+    "puzzle": "When a company deals with its own group companies, who checks that the price and the terms are fair?",
+    "ladder": [
+      ["Why are group-company entries special?", "They are related-party transactions: price and terms are not set at arm's length automatically."],
+      ["What papers should support them?", "Agreements, transfer-pricing basis, board approvals; for loans, interest terms."],
+      ["Why one line per ledger?", "The movement per group-company ledger shows the size; large single entries are named in the detail."]
+    ],
+    "rule": "Show the period's movement on every group-company ledger (GRNCONNECT, GRNINC, GRNDMCC, AMAN TRAVEL, branch groups), naming single entries of 20 x {journal_min} or more.",
+    "example": ["GRNCONNECT INC - R & P: 25 vouchers, net -22,812.", "What next?", "Match it with the same entries in GRN INC's books (the group match is not run in this tab)."],
+    "innocent": ["Is listing here a problem in itself?", "No: it is a disclosure list; the question is whether it is supported and matched."],
+    "quiz": [
+      ["Why is the IC1 group match not run here?", "It needs both companies' books loaded together."],
+      ["Which sign means 'we owe more'?", "Plus (credit) on the group ledger."]
+    ]
+  },
+
+  "OT3": {
+    "puzzle": "A line labelled 'Dr' should reduce the balance in our sign convention. What if it carries a positive amount?",
+    "ladder": [
+      ["What is the sign convention here?", "Credit positive, debit negative."],
+      ["What does a mismatch mean?", "A negative debit or negative credit entered in Tally: e.g. Discount Allowed as a negative credit."],
+      ["Why does that matter?", "Reports that read Dr/Cr columns show it on the wrong side; ledgers look smaller than activity."]
+    ],
+    "rule": "List lines labelled Dr with a positive amount or Cr with a negative amount.",
+    "example": ["Discount Allowed: Cr -50.", "What should it be?", "Dr 50."],
+    "innocent": ["Innocent reason?", "Tally allows negative entries for corrections; they should still be entered on the correct side."],
+    "quiz": [["Is the voucher still balanced?", "Yes: the total is right; only the presentation is wrong."], ["Why can it distort a ledger's turnover?", "Debits and credits are both understated by the negative entry."]]
+  },
+
+  "UB1": {
+    "puzzle": "A supplier balance is moved to income by journal. When is GRN entitled to keep that money?",
+    "ladder": [
+      ["What is an 'unclaimed' or 'write back' entry?", "Taking an old credit balance (owed to a supplier or customer) to income because no one claimed it."],
+      ["Why is it risky?", "The party may still claim it; income is recognised without a sale; it can be used to smooth profit."],
+      ["What else is listed?", "Sales invoices with no booking reference on parties whose account was cleared by journal from a miscellaneous / disputed / unclaimed credit ledger."]
+    ],
+    "rule": "List journals moving a party balance to an income ledger when the narration says unclaimed / undemanded, the income ledger is a write-back, or it is 'rebooking from same supplier' with no booking; plus invoices settled by such journals.",
+    "example": ["Journal: Supplier X Dr 5,000, Write Back Cr 5,000, narration 'undemanded'.", "What do you ask?", "How old the balance is, whether the supplier confirmed nothing is due, and who approved it."],
+    "innocent": ["Innocent reason?", "Genuinely time-barred balances, confirmed and approved."],
+    "quiz": [["A write-back put back on the supplier later appears as?", "A minus line (REVERSAL)."], ["Why note entries in the first four days of the month?", "The bookings behind them are from earlier months."]]
+  },
+
+  "BS1": {
+    "puzzle": "A customer normally owes GRN money; a supplier is normally owed money by GRN. What would you think if a customer's ledger closes in credit?",
+    "ladder": [
+      ["What does a customer in credit mean?", "The customer paid more than billed (an advance or overpayment) or was credited too much."],
+      ["And a supplier in debit?", "GRN paid in advance, overpaid, or a debit note was booked twice."],
+      ["Why does cash below nil always matter?", "Physical cash cannot be negative: an entry is missing or wrong."],
+      ["Why are 'advance', 'deposit' and 'wallet' ledgers left out?", "Their nature is to sit on that side (e.g. 'EET ADVANCE TO SUPPLIER', or a prepaid 'IOL WALLET' with a supplier)."],
+      ["A 'SUSPENSE ACCOUNT' grouped under Sundry Debtors closes in credit. Is it listed here?", "No. Suspense, test-party and holding accounts are listed once, by BS2, whichever side they are on."],
+      ["Why use the trial balance and not the day book?", "The closing balance includes the opening; a day book shows only the period's movements."]
+    ],
+    "rule": "From the trial balance, list sundry debtors in credit and sundry creditors in debit by {idle_balance_min} or more, and any cash ledger in credit; leave out staff, advance, deposit and wallet ledgers, and the holding accounts that BS2 lists.",
+    "example": ["ECO TRAVEL closes Cr 1,005,332 (opening Cr 826,069).", "What do you ask?", "Is this an agent advance (which bookings will use it), or receipts not matched to invoices?"],
+    "innocent": ["Innocent reason?", "Deposits by agents against future bookings: common and fine if tracked."],
+    "quiz": [["A balance with 0 lines in the period: what does that suggest?", "It is older than the period; nothing moved it. With a short period most balances look like this, so ask about the largest first."], ["Why not simply net customers in credit against those in debit?", "Netting hides advances and refunds owed to specific parties."]]
+  },
+
+  "BS2": {
+    "puzzle": "Some ledgers are waiting rooms: 'Suspense', 'Unidentified receipts', 'Disputed credit', a customer called 'TEST AGENT'. What should the balance on a waiting room be at the end of a period?",
+    "ladder": [
+      ["Why does a business open a suspense or 'unidentified' account at all?", "To book money now when it is not yet known whose it is or which ledger it belongs to. The entry is meant to be moved to its right ledger within days."],
+      ["What does a balance still sitting there tell you?", "Someone has not finished the job: a receipt not matched to a customer, a card dispute not settled, a difference nobody explained."],
+      ["Why does the age of the balance matter?", "The older it is, the harder it is to trace, and the easier it is for it to be quietly taken to income or written off."],
+      ["A party named 'test' carries a balance. What must have happened?", "Test bookings or test receipts were posted in the live books and never reversed. They do not belong there."],
+      ["OT1 already lists entries on suspense and test parties. Why is a second check needed?", "OT1 reads the day book, so it sees only the entries of the period. A balance parked last year has no entry this period. Only the trial balance, which carries the opening and closing balance, shows it."]
+    ],
+    "rule": "From the trial balance, list every balance-sheet ledger whose name marks it as a holding account (suspense, 'test', unidentified, unclaimed, unallocated, disputed, miscellaneous credit, unknown) and whose closing balance is {min_entry} or more, on either side.",
+    "example": ["SUSPENSE ACCOUNT: opening 522.01 Cr, no lines in the period, closing 522.01 Cr.", "Is it listed, and what do you ask?", "Yes. Ask what the 522.01 is made of (which receipts or entries), since when it has been there, and who is responsible for clearing it. 'No lines in the period' tells you it is older than the period."],
+    "innocent": ["Can a balance on a holding account be acceptable?", "For a short time, yes: a receipt identified a few days later, a card dispute still open with the bank. It should be supported by a list of the items and be cleared by an agreed date."],
+    "quiz": [
+      ["A 'SHORT & EXCESS' expense ledger shows a balance for the period. Is it listed here?", "No. It is an income and expense ledger, not a balance-sheet one: its balance is the period's entries, which OT1 lists."],
+      ["The same SUSPENSE ACCOUNT sits under Sundry Debtors and is in credit. Will it be on both BS1 and BS2?", "No, only on BS2. BS1 leaves out the holding accounts so that no balance is counted twice."]
+    ]
+  },
+  "TX3": {
+    "puzzle": "UAE VAT on most supplies is 5%. On a sales invoice, how would you check the VAT line is right without opening the invoice?",
+    "ladder": [
+      ["What is the base for the VAT?", "The taxable income lines of the same voucher (sales and direct income, excluding Round Off)."],
+      ["What should the VAT line be?", "5% of that base."],
+      ["How much difference is tolerated?", "1 unit, for rounding."]
+    ],
+    "rule": "For sales invoices and credit notes with a 'VAT-5%' line, list those where VAT differs from 5% of the taxable lines by more than 1.",
+    "example": ["Sales 1,000, VAT-5% 40.", "Listed?", "Yes: 5% is 50, difference 10."],
+    "innocent": ["Innocent reason?", "Part of the invoice is zero-rated or exempt (then it should be on a separate ledger)."],
+    "quiz": [["An invoice with no VAT line at all: tested?", "No: only vouchers carrying a VAT-5% line are tested."], ["Why exclude Round Off from the base?", "It is not a supply; including it would create false differences."]]
+  },
+
+  "TX1": {
+    "puzzle": "On a hotel booking the GST is charged on the service fee; on a package it is 5% or 18% of the value. How would you test every invoice at once?",
+    "ladder": [
+      ["What is the base?", "The service fee if there is one; else the income of the invoice."],
+      ["What should GST be?", "18% of the service fee; or 5% / 18% of the value for package and walk-in sales."],
+      ["What other errors can occur?", "CGST not equal to SGST, or IGST and CGST both charged on one invoice."]
+    ],
+    "rule": "List sales and credit notes where GST is not 18% of the service fee (or 5% / 18% of value without a fee) within 1, CGST differs from SGST, or IGST and CGST are both charged.",
+    "example": ["Service fee 1,000, IGST 150.", "Listed?", "Yes: 18% is 180."],
+    "innocent": ["Innocent reason?", "A fee partly exempt, or a credit note reversing an old rate."],
+    "quiz": [["CGST 90, SGST 90 on a fee of 1,000: listed?", "No: 180 = 18%."], ["Why can IGST and CGST never be on one invoice?", "A supply is either inter-state (IGST) or intra-state (CGST+SGST)."]]
+  },
+
+  "TX2": {
+    "puzzle": "A TDS ledger named '94J' tells you the section. How can the books show whether the rate deducted fits that section?",
+    "ladder": [
+      ["How is the rate worked out?", "TDS amount / expense amount of the journal (or the largest expense line)."],
+      ["Which rates are allowed?", "94J: 2% or 10%; 94H: 2%; 94C: 1% or 2%; 94I: 2% or 10% (Income-tax Act 2025 s.393)."],
+      ["Why also test against the largest line?", "TDS is often on the fee only, not on conveyance or GST added to the bill."]
+    ],
+    "rule": "List journals where TDS / expense fits none of the rates allowed for the section in the TDS ledger name (within 0.25 points), on either the whole expense or the largest line.",
+    "example": ["Fee 10,000, TDS 94J 500.", "Rate and verdict?", "5%: not allowed for 94J; listed."],
+    "innocent": ["Innocent reason?", "A lower-deduction certificate. Keep it on file."],
+    "quiz": [["Fee 10,000 + GST 1,800, TDS 1,000 (94J). Listed?", "No: 10% of the fee line."], ["Why is the section read from the ledger name?", "That is the only place the books record it."]]
+  },
+
+  "TX4": {
+    "puzzle": "Interest on a late-paid bill and interest on a loan look alike in the books. Why does GST care which it is?",
+    "ladder": [["Which is taxable?", "Interest for late payment of a bill is part of the supply's value (taxable)."], ["Which is exempt?", "Interest on loans and deposits."], ["So what do we list?", "Invoices with an interest line and a GST line, to confirm the type."]],
+    "rule": "List sales invoices and credit notes that carry both an interest line and a tax line.",
+    "example": ["Invoice: Interest 1,000, IGST 180.", "What do you confirm?", "That the interest is for late payment of a bill; if it is loan interest, GST should not be charged."],
+    "innocent": ["Innocent reason?", "Late-payment interest: GST is correct."],
+    "quiz": [["Interest with no GST: listed here?", "No: only interest with GST."], ["Why might charging GST wrongly still cost GRN?", "The customer may refuse to pay the tax, or claim a refund later."]]
+  },
+
+  "TX5": {"puzzle": "On a package sale, is GST due on the whole package or only on the service fee?", "ladder": [["What does the law say for tour packages?", "GST on the package value (5% without input credit, 18% with)."], ["What would 'GST on the fee only' look like?", "GST equal to 18% of the fee, tiny compared with the package value."]], "rule": "List package sales where GST is under 4% of the package value.", "example": ["Package 50,000, fee 1,000, GST 180.", "Listed?", "Yes: GST is 0.36% of the package."], "innocent": ["Innocent reason?", "The package is an export of service under LUT."], "quiz": [["Why the 4% cut-off?", "Below the lowest package rate (5%) after rounding."], ["What would GST at 5% be on 50,000 + 1,000?", "2,550."]]},
+  "TX6": {"puzzle": "When an Indian company buys a service from abroad, who pays the GST?", "ladder": [["Who pays?", "The buyer, under reverse charge (RCM)."], ["How do the books show it?", "A 'Reverse Charged' IGST line, or input credit lines."], ["How do we spot foreign services?", "Payee or bill showing foreign currency, LLC/GmbH, foreign cities or 'foreign spend'."]], "rule": "List expense entries above 1,000 from foreign-looking payees with no reverse-charge and no input-credit line (travel, visa, bank charges and similar left out).", "example": ["Software subscription USD, 20,000 expense, no RCM line.", "What is due?", "IGST at 18% = 3,600 under reverse charge."], "innocent": ["Innocent reason?", "The service is outside GST (e.g. exempt) or the RCM is booked in a separate monthly journal."], "quiz": [["Why exclude Expedia?", "It is a hotel supplier billed under the booking flow."], ["Is RCM a cost if paid on time?", "Usually not: the same amount comes back as input credit."]]},
+  "TX7": {"puzzle": "GRN gives agents free notebooks and bags. Can GRN take GST input credit on them?", "ladder": [["What does CGST s.17(5)(h) say?", "Goods given as free samples or gifts: input credit is blocked."], ["How do we find give-aways?", "Promotion expenses with narration words like notebook, bag, pen, T-shirt, gift."]], "rule": "List entries on promotion ledgers with input credit whose narration describes give-away items (brochures and printing left out).", "example": ["Promotion: 500 printed bags, input credit 900.", "Allowed?", "No if given free: reverse the 900."], "innocent": ["Innocent reason?", "Items sold, not given free."], "quiz": [["Brochures: blocked?", "Not by this test: they are advertising material, not gifts."], ["What is the fix?", "Reverse the credit and expense the GST."]]},
+  "TX8": {"puzzle": "A Delhi company receives CGST + SGST from a Mumbai supplier. What is wrong?", "ladder": [["When is CGST + SGST charged?", "Supplier and place of supply in the same State."], ["Can Delhi use Maharashtra's CGST/SGST?", "No: it should have been IGST."], ["When is it fine?", "The supplier is registered in Delhi (GSTIN starting 07)."]], "rule": "List input CGST + SGST from suppliers whose ledger name shows a city outside Delhi, unless the narration quotes a Delhi GSTIN.", "example": ["Hotel Pune: CGST 900 + SGST 900.", "Question?", "Was the place of supply Delhi? If not, the credit is not usable."], "innocent": ["Innocent reason?", "The supplier has a Delhi registration."], "quiz": [["GSTIN 07AAAAA0000A1Z5 in narration: listed?", "No."], ["Why is the city in a ledger name only a clue?", "It is how the ledger was named, not where the supplier is registered."]]},
+  "TX9": {"puzzle": "Input credit is claimed, but the cost in the same entry nets to nil. Where is the purchase?", "ladder": [["Why is that odd?", "Credit needs a real purchase; a cost debited and credited back is no purchase."], ["Second pattern?", "Card statement names a different supplier from the ledger: the GST invoice may not be from that supplier."]], "rule": "List input credit where the cost in the entry nets to nil, or a card narration does not mention the ledger supplier.", "example": ["Cost Dr 1,000, Cost Cr 1,000, Input IGST 180.", "Question?", "Where is the cost recorded, and is the invoice in GSTR-2B?"], "innocent": ["Innocent reason?", "Cost reclassified in the same entry."], "quiz": [["Paid straight from bank: tested for different supplier?", "No: a bank is not a supplier."], ["What document proves the credit?", "The supplier's invoice in GSTR-2B."]]},
+  "TY1": {"puzzle": "Professional fees and technical fees fall under the same TDS section but at different rates. How would you spot a mix-up?", "ladder": [["Rates?", "Professional 10%, technical 2%."], ["Signal?", "Professional ledger at 2%, or technical ledger at 10%."]], "rule": "List 94J entries where the rate is 2% on a professional/legal ledger or 10% on a technical ledger.", "example": ["Legal fees 50,000, TDS 1,000.", "Verdict?", "2% on a professional fee: 10% (5,000) due."], "innocent": ["Innocent reason?", "The service is really technical but booked to the wrong ledger."], "quiz": [["Which is riskier: short or excess deduction?", "Short: interest and disallowance of the expense."], ["Fix?", "Correct the deduction or the ledger."]]},
+  "TY2": {"puzzle": "Contract TDS is 1% for individuals and HUFs, 2% for others. A 'Pvt Ltd' contractor at 1%: right?", "ladder": [["How do we know the payee's status?", "From the name (Pvt, Ltd, LLP) or the 4th letter of the PAN (P = individual, H = HUF)."], ["What follows?", "Company at 1% means a short deduction."]], "rule": "List 94C entries at 1% where the payee looks like a company, firm or association.", "example": ["ABC Pvt Ltd, 100,000, TDS 1,000.", "Shortfall?", "1,000 (2% = 2,000)."], "innocent": ["Innocent reason?", "Lower-deduction certificate."], "quiz": [["PAN AAACX1234Y: status?", "C = company."], ["PAN ABCPX1234Y?", "P = individual: 1% fine."]]},
+  "TY3": {"puzzle": "Gift cards to business contacts: is it just a promotion cost?", "ladder": [["What does the benefit rule say?", "A benefit or perquisite given in business needs TDS."], ["How do we spot it?", "Promotion expense of 20,000 or more with gift card / voucher in the narration and no TDS line."]], "rule": "List promotion entries of 20,000 or more mentioning gifts or vouchers with no TDS line.", "example": ["Gift vouchers 50,000 to agents, no TDS.", "Due?", "TDS on the benefit."], "innocent": ["Innocent reason?", "Gifts to employees under payroll."], "quiz": [["Why the 20,000 floor?", "The benefit threshold."], ["Who bears the TDS if not deducted?", "GRN, with interest."]]},
+  "TY4": {"puzzle": "A large professional fee to an individual every month: consultant or disguised employee?", "ladder": [["Why ask?", "Employees get salary with TDS on slabs; a consultant gets 10% TDS."], ["Signal?", "Fee of 1 lakh or more to a name that is not a firm."]], "rule": "List 94J fees of 100,000 or more to payees that do not look like firms.", "example": ["Mr A, 1,50,000, TDS 15,000.", "Ask?", "Written contract, independence, other clients."], "innocent": ["Innocent reason?", "A genuine independent consultant."], "quiz": [["Is the TDS wrong here?", "Not necessarily: the status is the question."], ["Document to see?", "The consultancy agreement."]]},
+  "TZ1": {"puzzle": "Each month GST on sales is moved to GST payable by journal. How would you check the transfer is complete?", "ladder": [["What should move?", "Output GST on the period's invoices less credit notes."], ["And input?", "Input credit booked on the period's entries."]], "rule": "List GST ledgers where the transfer journal differs from the period's own GST by more than 10.", "example": ["Output IGST on invoices 50,000; moved 48,000.", "Gap?", "2,000 not transferred: check GSTR-1/3B."], "innocent": ["Innocent reason?", "Late invoices included in next month's return."], "quiz": [["Why compare with returns?", "The transfer should equal what was filed."], ["Tolerance?", "10."]]},
+  "TZ2": {"puzzle": "A sales invoice with no GST at all: when is that allowed?", "ladder": [["When is no GST correct?", "Export of service under LUT with payment received in foreign exchange (or as the law allows), or an exempt supply."], ["Why are group charges flagged?", "Charges to group companies in INR need the export conditions met."]], "rule": "List sales invoices of 1,000 or more with no IGST, CGST or SGST line.", "example": ["Invoice to GRNCONNECT DMCC, INR 5,00,000, no GST.", "Ask?", "LUT in place? Paid in foreign exchange?"], "innocent": ["Innocent reason?", "Valid export under LUT."], "quiz": [["Billed in USD: fully safe?", "Not by itself: how the money is received matters."], ["Document?", "LUT and bank realisation."]]}
+}

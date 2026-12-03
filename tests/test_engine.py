@@ -1,0 +1,280 @@
+"""Tests for the Tally TB engine.
+
+Run:  .venv\\Scripts\\python -m pytest -q          (fast edge-case tests + real-data golden tests)
+Golden tests are skipped automatically if the real export folders are not present.
+"""
+import sys
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+APP = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(APP))
+from tally_engine import Runner, detect  # noqa: E402
+
+CONFIG = APP / "subsidiaries.yaml"
+CO = "11111111-2222-3333-4444-555555555555"
+CO2 = "99999999-2222-3333-4444-555555555555"
+DATA = APP.parent / "26.11.2026"
+
+
+# ----------------------------------------------------------------------------- fixture builders
+def g(n, co=CO):
+    return f"{co}-{n:08x}"
+
+
+def dline(d, vno, party, narr, guid, ledger, amt, line_no, fc=None):
+    drcr = "Dr" if amt < 0 else "Cr"
+    dr = f"{-amt:.2f}" if amt < 0 else ""
+    cr = f"{amt:.2f}" if amt > 0 else ""
+    return (f'"{d}","Journal","{vno}","","{party}","{narr}","{guid}","{ledger}","{drcr}",{dr},{cr},'
+            f'{amt:.2f},{fc if fc else f"{amt:.2f}"},{line_no},')
+
+
+def write_daybook(path, records, from_="1-Apr-26", tamper_lines=0, co=CO):
+    """records: one string per day book line (may contain newlines inside the narration)."""
+    import re
+    dr = sum(float(m.group(1) or 0) for r in records for m in [re.search(r'"(?:Dr|Cr)",([^,]*),', r)])
+    n = len(records) + tamper_lines
+    body = list(records) + [
+        f'"CONTROL","Vouchers",0,"Lines",{n},"Dr total",{dr:.2f},"Cr total",{dr:.2f},"From","{from_}","To","",']
+    path.write_text("\r\n".join(body) + "\r\n", encoding="utf-16", newline="")
+    return path
+
+
+def write_ledgers(path, rows, from_="1-Apr-26", co=CO):
+    body = []
+    for i, (name, parent, primary, opening) in enumerate(rows):
+        o = "" if opening is None else f"{opening:.2f}"
+        body.append(f'"{name}","{parent}","{primary}","","Yes",{o},,,,,,"{g(9000 + i, co)}",')
+    body.append(f'"CONTROL","Ledgers",{len(rows)},"From","{from_}","To","",')
+    path.write_text("\r\n".join(body) + "\r\n", encoding="utf-16", newline="")
+    return path
+
+
+LEDGERS = [("Bank", "Bank Accounts", "Bank Accounts", -1000.0),
+           ('TA "HO" LTD - Odessa', "Overseas Parties", "Sundry Debtors", None),
+           ("Agoda - Usd", "Creditors", "Sundry Creditors", 1000.0),
+           ("Sales", "Sales Accounts", "Sales Accounts", None),
+           ("Weird\x01Group Ledger", "Misc\x02", "Current Liabilities", None)]
+
+
+def q1_records():
+    q1 = [
+        dline("1-Apr-26", "1", "x", 'Multi\nline "quoted" narration, with commas', g(1), 'TA "HO" LTD - Odessa', -500, 1),
+        dline("1-Apr-26", "1", "x", 'Multi\nline "quoted" narration, with commas', g(1), "Sales", 500, 2),
+        dline("2-Apr-26", "2", "y", "receipt", g(2), "Bank", -500, 3),
+        dline("2-Apr-26", "2", "y", "receipt", g(2), 'TA "HO" LTD - Odessa', 500, 4),
+        dline("3-Apr-26", "3", "z", "pay agoda", g(3), "Agoda USD", -200, 5, fc="-UUSD 54.46"),
+        dline("3-Apr-26", "3", "z", "pay agoda", g(3), "Bank", 200, 6),
+        dline("3-Apr-26", "3", "z", "pay agoda", g(3), "Weird\x01Group Ledger", 0, 7).replace(",0.00,0.00,7,", ",,,7,"),
+    ]
+    return q1
+
+
+def good_set(tmp_path):
+    q1 = q1_records()
+    q2 = [dline("1-Jul-26", "4", "w", "sale", g(4), "Bank", -100, 1),
+          dline("1-Jul-26", "4", "w", "sale", g(4), "Sales", 100, 2)]
+    f = [write_daybook(tmp_path / "db_q1.txt", q1),
+         write_daybook(tmp_path / "db_q2.txt", q2, from_="1-Jul-26"),
+         write_ledgers(tmp_path / "led_q1.txt", LEDGERS),
+         write_ledgers(tmp_path / "led_q2.txt",
+                       [("Bank", "Bank Accounts", "Bank Accounts", -1300.0),
+                        ('TA "HO" LTD - Odessa', "Overseas Parties", "Sundry Debtors", None),
+                        ("Agoda - Usd", "Creditors", "Sundry Creditors", 800.0),
+                        ("Sales", "Sales Accounts", "Sales Accounts", None),
+                        ("Weird\x01Group Ledger", "Misc\x02", "Current Liabilities", None)], from_="1-Jul-26")]
+    return f
+
+
+def run(files, tmp_path):
+    return Runner(files, CONFIG, out_root=tmp_path / "out").run()
+
+
+def status(res, title_start):
+    return next(c.status for c in res.checks if c.title.startswith(title_start))
+
+
+# ----------------------------------------------------------------------------- edge cases
+def test_detect(tmp_path):
+    f = good_set(tmp_path)
+    d = detect(f[0])
+    assert (d.kind, d.company_id, str(d.from_date), d.footer_count) == ("daybook", CO, "2026-04-01", 7)
+    assert detect(f[2]).kind == "ledger"
+
+
+def test_good_set_builds_balanced_tb(tmp_path):
+    res = run(good_set(tmp_path), tmp_path)
+    assert res.status in ("PASS", "WARN"), [(c.title, c.status, c.detail) for c in res.checks]
+    assert status(res, "Day books match") == "PASS"
+    assert status(res, "Trial balance agrees") == "PASS"
+    assert status(res, "Balances roll forward") == "PASS"
+    tb = pd.read_parquet(res.out_dir / "parquet" / "trial_balance.parquet").set_index("ledger")
+    assert tb.loc["Bank", "closing_dr"] == pytest.approx(1000 + 500 - 200 + 100)
+    assert tb.loc["Agoda - Usd", "closing_cr"] == pytest.approx(800)          # renamed ledger matched
+    assert tb.loc["Sales", "closing_cr"] == pytest.approx(600)
+    assert 'TA "HO" LTD - Odessa' in tb.index                                  # quotes in name kept
+    assert tb.closing_dr.sum() == pytest.approx(tb.closing_cr.sum())
+    assert res.excel.exists()
+
+
+def test_line_count_mismatch_fails(tmp_path):
+    f = good_set(tmp_path)
+    write_daybook(tmp_path / "db_q1.txt", q1_records(), tamper_lines=1)
+    res = run(f, tmp_path)
+    assert res.status == "FAIL" and status(res, "Day books match") == "FAIL"
+    assert not list((tmp_path / "out").glob("*/parquet"))                      # no TB data left behind
+
+
+def test_mixed_companies_fail(tmp_path):
+    f = good_set(tmp_path)
+    other = write_ledgers(tmp_path / "other.txt", LEDGERS, co=CO2)
+    res = run(f + [other], tmp_path)
+    assert status(res, "All files from one company") == "FAIL"
+
+
+def test_missing_opening_ledger_fails(tmp_path):
+    f = good_set(tmp_path)
+    res = run([f[0], f[1], f[3]], tmp_path)
+    assert status(res, "Opening balances available") == "FAIL"
+
+
+def test_same_daybook_twice_fails(tmp_path):
+    f = good_set(tmp_path)
+    copy = tmp_path / "copy_q1.txt"
+    copy.write_bytes(f[0].read_bytes())
+    res = run(f + [copy], tmp_path)
+    assert res.status == "FAIL"
+
+
+def test_unknown_ledger_fails(tmp_path):
+    f = good_set(tmp_path)
+    write_ledgers(tmp_path / "led_q1.txt", [r for r in LEDGERS if r[0] != "Sales"])
+    write_ledgers(tmp_path / "led_q2.txt", [r for r in LEDGERS if r[0] != "Sales"], from_="1-Jul-26")
+    res = run(f, tmp_path)
+    assert status(res, "Every day book ledger") == "FAIL"
+
+
+def test_truncated_file_fails(tmp_path):
+    f = good_set(tmp_path)
+    text = f[0].read_text(encoding="utf-16")
+    f[0].write_text(text[:text.index('"CONTROL"')], encoding="utf-16", newline="")   # cut-off export
+    res = run(f, tmp_path)
+    assert status(res, "Files recognised") == "FAIL"
+
+
+def write_ledgers_v13(path, rows, from_, to_):
+    """rows: (name, parent, primary, opening, debits, credits, closing) signed, -ve = Dr."""
+    f = lambda v: f"{v:.2f}" if v else ""
+    body = [f'"{n}","{p}","{pg}","","Yes",{f(o)},{f(c)},{f(o)},{f(dr)},{f(cr)},{f(c)},"{g(7000 + i)}",'
+            for i, (n, p, pg, o, dr, cr, c) in enumerate(rows)]
+    body.append(f'"CONTROL","Ledgers",{len(rows)},"From","{from_}","To","{to_}","Company","Test Co","Layout","v13",')
+    path.write_text("\r\n".join(body) + "\r\n", encoding="utf-16", newline="")
+    return path
+
+
+V13_ROWS = [("Bank", "Bank Accounts", "Bank Accounts", -1000.0, -600.0, 200.0, -1400.0),
+            ('TA "HO" LTD - Odessa', "Overseas Parties", "Sundry Debtors", 0.0, -500.0, 500.0, 0.0),
+            ("Agoda - Usd", "Creditors", "Sundry Creditors", 1000.0, -200.0, 0.0, 800.0),
+            ("Sales", "Sales Accounts", "Sales Accounts", 0.0, 0.0, 600.0, 600.0),
+            ("Weird\x01Group Ledger", "Misc\x02", "Current Liabilities", 0.0, 0.0, 0.0, 0.0)]
+
+
+def test_v13_closing_matches_tally(tmp_path):
+    f = good_set(tmp_path)
+    v13 = write_ledgers_v13(tmp_path / "led_apr_sep.txt", V13_ROWS, "1-Apr-26", "30-Sep-26")
+    res = run([f[0], f[1], v13], tmp_path)
+    assert status(res, "Closing balances agree with Tally") == "PASS", \
+        [(c.title, c.status, c.detail) for c in res.checks]
+    assert str(res.period_to) == "2026-09-30"
+
+
+def test_v13_closing_mismatch_flagged(tmp_path):
+    f = good_set(tmp_path)
+    rows = list(V13_ROWS)
+    rows[2] = ("Agoda - Usd", "Creditors", "Sundry Creditors", 1000.0, -200.0, 0.0, 750.0)   # Tally says 750
+    v13 = write_ledgers_v13(tmp_path / "led_apr_sep.txt", rows, "1-Apr-26", "30-Sep-26")
+    res = run([f[0], f[1], v13], tmp_path)
+    c = next(c for c in res.checks if c.title.startswith("Closing balances agree with Tally"))
+    assert c.status == "WARN" and "1 ledgers" in c.detail
+
+
+def test_v12_ledger_says_closing_not_checked(tmp_path):
+    res = run(good_set(tmp_path), tmp_path)
+    assert status(res, "Closing balances agree with Tally") == "INFO"
+
+
+def strip_period(path):
+    """Simulate an older TDL: CONTROL line without From/To."""
+    t = path.read_text(encoding="utf-16")
+    i = t.index('"From"')
+    path.write_text(t[:i] + "\r\n", encoding="utf-16", newline="")
+    return path
+
+
+def test_old_tdl_without_from_date_still_works(tmp_path):
+    f = good_set(tmp_path)
+    for p in (f[0], f[2]):
+        strip_period(p)
+    res = Runner([f[0], f[2]], CONFIG, out_root=tmp_path / "out", mode="daybook").run()
+    assert res.status == "WARN" and status(res, "Period dates") == "WARN"
+    assert str(res.period_from) == "2026-04-01" and list(res.out_dir.glob("*.csv"))
+    tb = Runner([f[0], f[2]], CONFIG, out_root=tmp_path / "out2").run()
+    assert tb.status == "WARN" and status(tb, "Trial balance agrees") == "PASS"
+
+
+def test_daybook_export(tmp_path):
+    f = good_set(tmp_path)
+    res = Runner(f, CONFIG, out_root=tmp_path / "out", mode="daybook").run()   # ledger lists ignored
+    assert res.status in ("PASS", "WARN"), [(c.title, c.status, c.detail) for c in res.checks]
+    assert status(res, "Ledger lists") == "INFO"
+    csv = next(res.out_dir.glob("*.csv"))
+    df = pd.read_csv(csv, encoding="utf-8-sig")
+    assert len(df) == 9 and round(df.amount.sum(), 2) == 0
+    assert any("quoted" in str(n) and "\n" in str(n) for n in df.narration)     # multi-line narration kept
+    assert (res.out_dir / "parquet" / "daybook.parquet").exists()
+    xl = pd.ExcelFile(res.excel)
+    assert {"Control Checks", "By Month & Type", "By Ledger"} <= set(xl.sheet_names)
+
+
+def test_daybook_export_blocked_when_debit_not_credit(tmp_path):
+    recs = q1_records() + [dline("4-Apr-26", "9", "q", "one-sided", g(9), "Bank", -75, 8)]   # Dr 75, no Cr
+    bad = write_daybook(tmp_path / "db_bad.txt", recs)
+    res = Runner([bad], CONFIG, out_root=tmp_path / "out", mode="daybook").run()
+    assert res.status == "FAIL" and status(res, "Debit = Credit") == "FAIL"
+    assert not list(res.out_dir.glob("*.csv")) and not (res.out_dir / "parquet").exists()
+
+
+def test_daybook_export_footer_mismatch_is_only_a_warning(tmp_path):
+    f = write_daybook(tmp_path / "db_q1.txt", q1_records(), tamper_lines=2)
+    res = Runner([f], CONFIG, out_root=tmp_path / "out", mode="daybook").run()
+    assert status(res, "Debit = Credit") == "PASS"
+    assert status(res, "Day books match Tally's control totals") == "WARN"
+    assert res.status == "WARN" and list(res.out_dir.glob("*.csv"))
+
+
+# ----------------------------------------------------------------------------- golden (real data)
+GOLDEN = {
+    "DMC": dict(dr=1_052_238_484.65, closing=292_643_083.62, rf=(315, -59_346.71)),
+    "GRN INC": dict(dr=516_173_610.26, closing=78_393_456.34, rf=(47, -6_536.99)),
+    "aman": dict(dr=12_022_465_942.12, closing=3_045_540_327.32, rf=(112, 3_175_820.88)),
+}
+
+
+@pytest.mark.parametrize("folder", list(GOLDEN))
+def test_golden(folder, tmp_path):
+    src = DATA / folder
+    if not src.exists():
+        pytest.skip(f"{src} not present")
+    exp = GOLDEN[folder]
+    res = Runner(sorted(src.glob("*.txt")), CONFIG, out_root=tmp_path).run()
+    assert res.status == "WARN", [(c.title, c.status) for c in res.checks]
+    tb = pd.read_parquet(res.out_dir / "parquet" / "trial_balance.parquet")
+    assert round(tb.debit.sum(), 2) == pytest.approx(exp["dr"], abs=0.01)
+    assert round(tb.closing_dr.sum(), 2) == pytest.approx(exp["closing"], abs=0.01)
+    assert round(tb.closing_cr.sum(), 2) == pytest.approx(exp["closing"], abs=0.01)
+    rf = pd.read_excel(res.excel, sheet_name="Roll-forward Check", header=2)
+    rf = rf[rf.ledger.notna() & (rf.as_at != "TOTAL")]
+    assert (len(rf), round(rf.difference.sum(), 2)) == (exp["rf"][0], pytest.approx(exp["rf"][1], abs=0.01))
