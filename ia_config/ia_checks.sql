@@ -43,7 +43,9 @@ create or replace temp macro staff_text(t) as regexp_matches(t,
 -- A voucher number shown with the leading zeros of its series (NS1).
 create or replace temp macro padn(n, w) as lpad(n::varchar, greatest(w, length(n::varchar))::int, '0');
 
-create or replace temp view v_lines as
+-- Speed: v_lines, v_vouchers and v_booking_pl are built once as tables (not views), so the regular expressions and the
+-- booking-key joins run once per report instead of once per check.
+create or replace temp table v_lines as
 with r as (
   select l.*,
     nullif(regexp_extract(l.narration, 'BID-([0-9]+)', 1), '') as own_bid,
@@ -84,17 +86,20 @@ select r.* exclude (own_bid), m.parent, m.primary_group,
        else 'OTHER' end as vclass
 from r
 left join ledgers m on m.ledger = r.ledger
-left join gb on gb.grn_no = r.grn_no and r.own_bid is null
-left join ib on ib.inv_ref = r.inv_ref and r.own_bid is null and gb.bid is null
-left join ig on ig.inv_ref = r.inv_ref and r.own_bid is null and gb.bid is null and ib.bid is null and r.grn_no is null;
+-- Speed: plain equality joins (hash joins). The order of preference lives in the coalesce() above, which gives the same keys as
+-- joining each table only when the earlier ones found nothing - a join condition that reads an earlier join's result made
+-- DuckDB loop over every pair of rows (over two minutes on a seven-month DMCC day book).
+left join gb on gb.grn_no = r.grn_no
+left join ib on ib.inv_ref = r.inv_ref
+left join ig on ig.inv_ref = r.inv_ref;
 
-create or replace temp view v_vouchers as
+create or replace temp table v_vouchers as
 select guid, any_value(vdate) vdate, any_value(vtype) vtype, any_value(vclass) vclass, any_value(vno) vno, any_value(vref) vref,
   any_value(party) party, any_value(narration) narration, any_value(booking_key) booking_key, count(*) n_lines,
   sum(debit) total_dr, round(sum(amount), 2) net, min(src_row) src_row
 from v_lines group by guid;
 
-create or replace temp view v_booking_pl as
+create or replace temp table v_booking_pl as
 select booking_key,
   sum(case when cls='REVENUE' then amount else 0 end) revenue,
   sum(case when cls='OTHER_DIRECT_INCOME' then amount else 0 end) other_direct_income,
@@ -116,12 +121,45 @@ select booking_key,
   string_agg(distinct case when vclass in ('PURCHASE','DEBIT_NOTE') then party end, '; ' order by case when vclass in ('PURCHASE','DEBIT_NOTE') then party end) supplier
 from v_lines where booking_key is not null group by booking_key;
 
+-- Booking references shown on every item of the report (meeting 04-Dec-2026: BID and supplier booking reference on every output,
+-- a missing one flagged). The supplier confirmation is read as in BC4: the purchase voucher reference, else the last word of the
+-- purchase narration when it holds a digit ("... GRN-2607-17791 BTS9RW").
+create or replace temp table booking_refs as
+select booking_key, min(bid_no) bid, min(grn_no) grn,
+  string_agg(distinct case when vclass='PURCHASE' then coalesce(nullif(trim(vref),''),
+      nullif(regexp_extract(trim(narration), '([A-Za-z]*[0-9][A-Za-z0-9-]{3,})$', 1),'')) end, ', ') sref
+from v_lines where booking_key is not null group by 1;
+
+-- Every booking number quoted in any narration of the whole file (not only the audit period), with the side of the voucher.
+-- Used by BC1 / BC2 to show the trail of a booking outside its own entries (meeting 04-Dec-2026: search the cumulative period,
+-- other references and journals before concluding that a purchase or a sale is missing). A bare 7-digit number is read as a BID.
+create or replace temp table ref_tok as
+with v as (select guid, any_value(vdate) vdate, any_value(vtype) vtype, any_value(vno) vno, any_value(narration) n from lines_all group by guid),
+t as (select guid, vdate, vtype, vno, unnest(regexp_extract_all(n, 'GRN-[0-9]{4,6}-[0-9]+|BID-?[0-9]{5,9}|(?:^|[^0-9A-Za-z/.,-])[0-9]{7}(?:[^0-9]|$)')) t from v)
+select distinct case when t like 'GRN%' then t else 'BID-'||regexp_extract(t, '([0-9]{5,9})', 1) end tok, guid, vdate, vtype, vno,
+  case when vtype in ('Online Booking','Sales','Hotel-CN','Hotel - CN','Credit Note') then 'customer'
+       when vtype in ('Online Purchase','Purchase','Debit Note','Hotel-DN','Hotel - DN') then 'supplier'
+       when vtype in ('Receipt','Online Payment Agent') then 'receipt'
+       when vtype = 'Payment' then 'payment' else 'journal' end side
+from t;
+
+create or replace temp table booking_tok as
+select booking_key, 'BID-'||bid tok from booking_refs where bid is not null
+union select booking_key, grn from booking_refs where grn is not null;
+
 -- @check BC1 | ALL | Customer billed but no live supplier booking
 -- Adapted: the check-in date is read with checkin_of() (the narration is "... 07-SEP-2026 12-SEP-2026 ..." or "...,09/Jul/26,11/Jul/26,...").
 with d as (select booking_key, min(vdate) dn_date,
     max(nullif(trim(regexp_extract(regexp_replace(narration,'\s+',' ','g'), '(?i)((as ?per|a ?s ?per|s per) .*)$', 1)),'')) dn_note
   from v_lines where vclass='DEBIT_NOTE' and booking_key is not null group by 1),
-s as (select booking_key, min(checkin_of(narration)) checkin from v_lines where vclass='SALE' and booking_key is not null group by 1)
+s as (select booking_key, min(checkin_of(narration)) checkin from v_lines where vclass='SALE' and booking_key is not null group by 1),
+-- the booking's trail outside its own entries: supplier entries dated outside the audit period, journals and payments quoting it
+tr as (select k.booking_key,
+    count(distinct t.guid) filter (where t.side='supplier' and (t.vdate < p.period_start or t.vdate > p.period_end)) n_out,
+    count(distinct t.guid) filter (where t.side in ('journal','payment')) n_jv,
+    string_agg(distinct t.vtype||' '||t.vno||' '||strftime(t.vdate,'%d-%m-%Y'), '; ')
+      filter (where (t.side='supplier' and (t.vdate < p.period_start or t.vdate > p.period_end)) or t.side in ('journal','payment')) lst
+  from booking_tok k join ref_tok t using(tok) cross join per p group by 1)
 select b.first_date, 'Booking', b.booking_key, b.customer, b.supplier, b.booking_key, b.revenue,
   'Net sales '||round(b.revenue,2)||'. Supplier cost left on the booking: '||
   case when b.supplier_cost_live > 0.5 then 'none - the supplier debit notes are '||round(b.supplier_cost_live,2)||' more than the supplier bookings in the period (the stay was bought in an earlier period, or more was claimed back than was bought)'
@@ -131,15 +169,27 @@ select b.first_date, 'Booking', b.booking_key, b.customer, b.supplier, b.booking
        else ' Supplier debit note dated '||strftime(d.dn_date,'%d-%m-%Y')||
          case when s.checkin is null then '' when d.dn_date < s.checkin then ', before check-in ('||strftime(s.checkin,'%d-%m-%Y')||'): a cancellation before the stay'
               else ', on or after check-in ('||strftime(s.checkin,'%d-%m-%Y')||'): a no-show or a refund after the stay began' end||'.'||
-         coalesce(' Note on the debit note: "'||left(d.dn_note,70)||'".','') end
-from v_booking_pl b left join d using(booking_key) left join s using(booking_key)
+         coalesce(' Note on the debit note: "'||left(d.dn_note,70)||'".','') end||
+  case when coalesce(tr.n_out,0) > 0 then ' TRAIL: '||tr.n_out||' supplier entr'||case when tr.n_out=1 then 'y' else 'ies' end||' for this booking dated outside the audit period - likely timing, not a missing purchase.' else '' end||
+  case when coalesce(tr.n_jv,0) > 0 then ' TRAIL: '||tr.n_jv||' journal or payment entr'||case when tr.n_jv=1 then 'y' else 'ies' end||' quote this booking - the cost may be booked by journal or under another reference.' else '' end||
+  coalesce(' See: '||left(tr.lst,200)||'.','')
+from v_booking_pl b left join d using(booking_key) left join s using(booking_key) left join tr using(booking_key)
 where b.n_sale - b.n_cn > 0 and b.revenue > (select small_floor from thr) and -b.supplier_cost_live < 0.01*b.revenue;
 
 -- @check BC2 | ALL | Supplier booking live but no live customer invoice
+with tr as (select k.booking_key,
+    count(distinct t.guid) filter (where t.side='customer' and (t.vdate < p.period_start or t.vdate > p.period_end)) n_out,
+    count(distinct t.guid) filter (where t.side in ('journal','receipt')) n_jv,
+    string_agg(distinct t.vtype||' '||t.vno||' '||strftime(t.vdate,'%d-%m-%Y'), '; ')
+      filter (where (t.side='customer' and (t.vdate < p.period_start or t.vdate > p.period_end)) or t.side in ('journal','receipt')) lst
+  from booking_tok k join ref_tok t using(tok) cross join per p group by 1)
 select first_date, 'Booking', booking_key, customer, supplier, booking_key, supplier_cost_live,
   'Net supplier cost (excluding MST rebooking fee) '||round(supplier_cost_live,2)||', net sales '||round(revenue,2)||
-  ' (supplier bookings '||n_purchase_live||', debit notes '||n_dn||', disputed-credit claims '||n_claim||', invoices '||n_sale||', credit notes '||n_cn||')'
-from v_booking_pl
+  ' (supplier bookings '||n_purchase_live||', debit notes '||n_dn||', disputed-credit claims '||n_claim||', invoices '||n_sale||', credit notes '||n_cn||').'||
+  case when coalesce(tr.n_out,0) > 0 then ' TRAIL: '||tr.n_out||' customer invoice or credit note for this booking dated outside the audit period - likely timing, not missing revenue.' else '' end||
+  case when coalesce(tr.n_jv,0) > 0 then ' TRAIL: '||tr.n_jv||' journal or receipt entr'||case when tr.n_jv=1 then 'y' else 'ies' end||' quote this booking - the sale may be under another reference.' else '' end||
+  coalesce(' See: '||left(tr.lst,200)||'.','')
+from v_booking_pl left join tr using(booking_key)
 where n_purchase_live - n_dn > 0 and -supplier_cost_live > (select small_floor from thr) and revenue < 0.01*(-supplier_cost_live);
 
 -- @check BC3 | ALL | A cancellation recorded on one side only
@@ -169,11 +219,14 @@ g as (select v0.*,
    from v0 join p using(conf)),
 grp as (select g.conf, count(distinct g.booking_key) nb,
    count(distinct g.booking_key) filter (where l.supplier_cost_live < -0.5) nb_live,
-   count(distinct g.guest) ng, count(distinct g.checkin) nc
+   count(distinct g.guest) ng, count(distinct g.checkin) nc,
+   max(case when l.n_cn > 0 and l.revenue <= (select small_floor from thr) then 1 else 0 end) has_cancel
    from g join v_booking_pl l using(booking_key) group by 1),
-keep as (select conf, nb, nc from grp where nb_live >= 2 and not (ng = nb and nc = 1))
+keep as (select conf, nb, nc, has_cancel from grp where nb_live >= 2 and not (ng = nb and nc = 1))
 select g.vdate, g.vtype, g.vno, g.party, g.conf, g.booking_key, g.net,
-  'Confirmation '||g.conf||' on '||k.nb||' bookings'||case when exists (select 1 from g g2 where g2.conf=g.conf and g2.guest=g.guest and g2.booking_key<>g.booking_key) then ': same guest on another booking' when k.nc > 1 then ': used for different stay dates' else ': same stay as a booking with a repeated guest' end
+  'Confirmation '||g.conf||' on '||k.nb||' bookings'||case when exists (select 1 from g g2 where g2.conf=g.conf and g2.guest=g.guest and g2.booking_key<>g.booking_key) then ': same guest on another booking' when k.nc > 1 then ': used for different stay dates' else ': same stay as a booking with a repeated guest' end||
+  case when k.has_cancel = 1 then '. One of these bookings was cancelled for the customer: probably a rebooking under the same confirmation. Confirm with the supplier portal before treating it as a duplicate purchase.'
+       else '. No booking of the group was cancelled: check the supplier portal for a genuine duplicate purchase.' end
 from g join keep k using(conf);
 
 -- @check BP1 | ALL | Loss-making bookings
@@ -221,7 +274,21 @@ union all
 select max(vdate), 'Invoice', string_agg(vno, ', ' order by vno), any_value(party), ledger, null, sum(amount),
   'Commission invoiced to Booking.com in the period ('||count(*)||' invoice), booked to '||ledger
 from v_lines where cls in ('REVENUE','OTHER_DIRECT_INCOME','OTHER_INCOME') and vclass='SALE' and narration ilike '%commission%'
-  and (regexp_matches(narration, '(?i)booking ?\. ?com') or party ilike 'booking_dot_com%') and not (ledger ilike 'COMMISSION R%Booking%') group by ledger;
+  and (regexp_matches(narration, '(?i)booking ?\. ?com') or party ilike 'booking_dot_com%') and not (ledger ilike 'COMMISSION R%Booking%') group by ledger
+union all
+-- Month by month (meeting 04-Dec-2026): commission is received in one monthly total and passed on booking by booking, on check-out or
+-- cancellation dates, so a single month can be negative from timing alone. The cumulative net over the period is what matters.
+-- No amount on these rows: they re-state the totals above by month.
+select m, 'Month', strftime(m,'%b-%Y'), null, 'Booking.com commission by month', null, null,
+  'Received '||round(rec,2)||', passed on '||round(-pas,2)||', net '||round(rec+pas,2)||'. Cumulative net from the start of the period: '||
+  round(sum(rec+pas) over (order by m),2)||case when sum(rec+pas) over (order by m) < 0 then ' (more passed on than received so far)' else '' end||'.'
+from (select last_day(vdate) m,
+        sum(case when not (ledger ilike '%sharing%') then amount else 0 end) rec,
+        sum(case when ledger ilike '%sharing%' then amount else 0 end) pas
+      from v_lines where ledger ilike 'Booking.com comm sharing' or ledger ilike 'COMMISSION R%Booking%'
+         or (cls in ('REVENUE','OTHER_DIRECT_INCOME','OTHER_INCOME') and vclass='SALE' and narration ilike '%commission%'
+             and (regexp_matches(narration, '(?i)booking ?\. ?com') or party ilike 'booking_dot_com%'))
+      group by 1) x;
 
 -- @check NS1 | ALL | Missing numbers in customer invoice, credit note and debit note series
 -- Adapted: DMCC numbers its own series "INV2627DMCC/10248", "CN2627DMCC/290", "DN/2627/DMCC/375" (no "PUR/" purchase series is tested).
@@ -282,12 +349,12 @@ from v_lines l cross join thr t where l.vclass='JOURNAL' and day(l.vdate) >= day
 
 -- @check JV4 | ALL | Same amount to the same ledger in two journals within 7 days
 with ln as (select guid, ledger, sum(amount) net from v_lines where vclass='JOURNAL' group by all),
-j as (select l.guid, l.vdate, l.vtype, l.vno, l.party, l.ledger, l.booking_key, l.amount, l.narration from v_lines l
+j as (select l.guid, l.vdate, l.vtype, l.vno, l.party, l.ledger, l.booking_key, l.amount, l.narration, l.fx_ccy from v_lines l
   join ln on ln.guid=l.guid and ln.ledger=l.ledger cross join thr t
   where l.vclass='JOURNAL' and abs(ln.net)>=0.01 and abs(l.amount) >= t.journal_min/10 and l.cls not in ('TAX','BANK_CASH')),
 p as (select a.vdate, b.vdate vdb, a.vtype, a.party, a.booking_key, a.guid ga, b.guid gb, a.vno va, b.vno vb, a.amount, a.ledger, a.narration na, b.narration nb
   from j a join j b on a.ledger=b.ledger and a.amount=b.amount and a.guid<>b.guid and a.vno<b.vno and abs(datediff('day',a.vdate,b.vdate))<=7
-  and coalesce(a.booking_key,'none')=coalesce(b.booking_key,'none')),
+  and coalesce(a.booking_key,'none')=coalesce(b.booking_key,'none') and a.party=b.party and a.fx_ccy=b.fx_ccy),
 x as (select *,
   list_filter(list_distinct(regexp_extract_all(na,'[0-9]{1,2}[./][0-9]{1,2}[./][0-9]{2,4}|[A-Za-z0-9-]{6,}')), lambda z: regexp_matches(z,'[0-9]') and (regexp_matches(z,'[A-Za-z./]') or length(z)>=8)) ia,
   list_filter(list_distinct(regexp_extract_all(nb,'[0-9]{1,2}[./][0-9]{1,2}[./][0-9]{2,4}|[A-Za-z0-9-]{6,}')), lambda z: regexp_matches(z,'[0-9]') and (regexp_matches(z,'[A-Za-z./]') or length(z)>=8)) ib from p),
@@ -295,20 +362,22 @@ y as (select *, len(list_filter(ia, lambda z: not list_contains(ib,z)))>0 and le
 z as (select *, row_number() over (partition by ga, gb order by amount desc, ledger) rn,
   string_agg(ledger||' '||round(amount,2), '; ') over (partition by ga, gb order by amount desc, ledger rows between unbounded preceding and unbounded following) legs
   from y where not diff_ids)
-select vdate, vtype, va, party, ledger, booking_key, abs(amount), 'Same amount also in journal '||vb||' on '||strftime(vdb,'%d-%m-%Y')||' (ledgers: '||legs||')'
+select vdate, vtype, va, party, ledger, booking_key, abs(amount), 'Same amount, ledger, party, booking and currency also in journal '||vb||' on '||strftime(vdb,'%d-%m-%Y')||' - two separate vouchers, not the debit and credit of one entry (ledgers: '||legs||'). Narration of '||va||': '||coalesce(nullif(left(regexp_replace(na,'\s+',' ','g'),90),''),'(none)')||'. Narration of '||vb||': '||coalesce(nullif(left(regexp_replace(nb,'\s+',' ','g'),90),''),'(none)')||'.'
 from z where rn=1
   and not exists (select 1 from (select unnest(regexp_extract_all(replace(z.na,',',''),'[0-9]+\.[0-9]{1,2}')) v) n, (values (2),(3),(4),(5)) k(m)
                   where abs(try_cast(n.v as double) - k.m*abs(z.amount)) <= 0.05);
 
 -- @check FX1 | ALL | Voucher recorded at an exchange rate away from that day's usual rate
 -- Adapted: the party ledger's currency is also read from names such as "Goelevate - USD" or "elevate_qtech - eur" (any capitals).
-with r as (select l.guid, l.vdate, l.fx_ccy, l.amount/l.fx_amount rate, l.vtype, l.vno, l.party, l.ledger, l.cls, l.booking_key, l.amount, l.fx_amount,
+with r as (select l.guid, l.vdate, l.fx_ccy, l.amount/l.fx_amount rate, l.vtype, l.vno, l.party, l.ledger, l.cls, l.booking_key, l.amount, l.fx_amount, l.vclass,
     case when l.cls in ('CREDITOR','DEBTOR') then nullif(regexp_extract(upper(l.ledger),'[- ](USD|EUR|GBP|AED|SGD|THB|INR|CHF|PLN|SEK|JPY)\s*$',1),'') end led_ccy
   from v_lines l cross join meta m where l.fx_ccy<>m.currency and abs(l.fx_amount)>=10 and l.cls<>'FX'),
 md as (select vdate, fx_ccy, median(rate) med, count(*) c from r group by all),
 x as (select r.*, md.med, r.amount - r.fx_amount*md.med eff from r join md using(vdate, fx_ccy) cross join thr t
   where md.c >= 5 and abs(r.rate/md.med-1)*100 > t.rate_tol_pct),
-v as (select guid, any_value(vdate) vdate, any_value(vtype) vtype, any_value(vno) vno, any_value(party) party, any_value(booking_key) bk,
+orig as (select booking_key, fx_ccy, arg_min(rate, vdate) rate0, min(vdate) d0 from r
+  where vclass in ('SALE','PURCHASE') and booking_key is not null and cls in ('DEBTOR','CREDITOR') group by all),
+v as (select guid, any_value(vdate) vdate, any_value(vtype) vtype, any_value(vno) vno, any_value(party) party, any_value(booking_key) bk, any_value(vclass) vc,
     string_agg(distinct ledger, ' | ' order by ledger) leds, any_value(fx_ccy) ccy, max(abs(fx_amount)) fxa, any_value(rate) rate, any_value(med) med,
     max(led_ccy) led_ccy, any_value(rate) filter (where led_ccy is not null) rate_party,
     sum(case when cls in ('REVENUE','OTHER_DIRECT_INCOME','SUPPLIER_COST','DIRECT_COST','OVERHEAD','OTHER_INCOME') then eff end) eff_pl,
@@ -322,8 +391,12 @@ select v.vdate, vtype, vno, party, leds, bk, case when x2.tg_med is not null the
   case when x2.tg_med is not null then 'Currency tag only: the ledger is in '||v.led_ccy||' and the rate fits the usual '||v.led_ccy||' rate of the period ('||round(x2.tg_med,4)||'). The amount in the books looks right; the entry is tagged '||ccy||' instead of '||v.led_ccy||'. Correct the currency on the entry. No amount is shown.'
        when eff_pl is not null then 'Effect on income or cost if the usual rate is right: '||round(eff_pl,2)||' (minus = profit shown too low).'
        else 'No income or cost line: the gap of '||round(coalesce(eff_party,0),2)||' sits in the party balance and will come out later as exchange gain or loss.' end||
-  case when x2.tg_med is not null then '' else ' Check the rate and that the currency of the entry is right.' end
-from v left join (select guid, tg_med from vt) x2 using(guid)
+  case when x2.tg_med is not null then '' else ' Check the rate and that the currency of the entry is right.' end||
+  case when v.vc in ('CREDIT_NOTE','DEBIT_NOTE','SUPPLIER_CLAIM') and o.rate0 is not null then
+    ' This is a reversal: the original booking of '||strftime(o.d0,'%d-%m-%Y')||' was at '||round(o.rate0,4)||
+    case when abs(v.rate/o.rate0-1) < 0.002 then ', the same rate as this entry. Reversing at the original rate is a common policy - confirm the forex policy before treating it as an error.'
+         else ', and this entry uses neither the original rate nor the day''s usual rate. Confirm which rate the forex policy requires.' end else '' end
+from v left join (select guid, tg_med from vt) x2 using(guid) left join orig o on o.booking_key = v.bk and o.fx_ccy = v.ccy
 where abs(coalesce(eff_pl, eff_party, 0)) >= (select small_floor from thr);
 
 -- @check FX2 | ALL | Forex gain/loss adjustment vouchers on the last day of the month
@@ -397,12 +470,14 @@ from v where abs(vat-0.05*base) > 1;
 
 -- @check OT1 | ALL | Test parties, suspense, write-off and short & excess entries
 with o as (select l.vdate, l.vtype, l.vno, l.party, l.ledger, l.booking_key, l.amount, 'Narration: '||coalesce(nullif(l.narration,''),'(none)') narr,
-    (abs(l.amount) >= t.roundoff_list_min or l.ledger ilike '%suspense%' or l.ledger ilike 'write off%') big, t.roundoff_list_min lim
+    (abs(l.amount) >= t.roundoff_list_min or l.ledger ilike '%suspense%' or l.ledger ilike 'write off%') big, t.roundoff_list_min lim,
+    case when regexp_matches(l.party,'(?i)\btest\b') then l.party else l.ledger end bal_of
   from v_lines l cross join thr t
   where (regexp_matches(l.party,'(?i)\btest\b') or l.ledger ilike '%suspense%' or l.ledger ilike 'write off%' or l.ledger ilike 'short & excess%') and abs(l.amount)>=1
     and l.guid not in (select guid from staff_voucher)
     and not staff_text(l.party||' | '||l.ledger||' | '||l.narration))
-select vdate, vtype, vno, party, ledger, booking_key, amount, narr from o where big
+select o.vdate, o.vtype, o.vno, o.party, o.ledger, o.booking_key, o.amount, o.narr||coalesce('. Closing balance of '||o.bal_of||': '||round(tb.closing_cr-tb.closing_dr,2)||' (plus = credit). Ask for the approval, the purpose and the supporting of this entry.','')
+from o left join tb on tb.ledger = o.bal_of where o.big
 union all
 select max(vdate), 'Small entries', '('||count(*)||' entries)', null, ledger, null, round(sum(amount),2),
   count(*)||' entries under the listing limit, added together. Debits '||round(-sum(case when amount<0 then amount else 0 end),2)||', credits '||round(sum(case when amount>0 then amount else 0 end),2)||'.'
@@ -622,3 +697,44 @@ where coalesce(t.nature,'') not in ('P&L','Difference') and holding_text(t.ledge
   and upper(t.ledger) not in (select ledger from staff_ledger)
   and not staff_text(t.ledger||' | '||coalesce(t.parent_group,''))
 order by abs(t.closing_cr - t.closing_dr) desc, t.ledger;
+
+-- @check DP1 | ALL | Same bank or card reference and amount on more than one voucher (new: meeting 04-Dec-2026)
+-- Duplicate card / bank entries and repeated cheques. The bank's own transaction reference is the third field of a bank-statement
+-- narration ("02 Apr 2026<tab>02 Apr 2026<tab>033CMDB261040002<tab>Cheque Deposit ..."); a card receipt quotes the gateway order
+-- ("ORD-20261020090703"); a cheque is read from "Chq No 012165". Vouchers are compared, never the debit and credit lines of one voucher,
+-- and only vouchers with the same total: one reference on different amounts (a transfer and its bank charge) is not a duplicate.
+-- The first voucher carries no amount; each further copy carries its total, so the sheet total is the value that may be double.
+with v as (select guid, any_value(vdate) vdate, any_value(vtype) vtype, any_value(vno) vno, any_value(party) party, any_value(booking_key) bk,
+    any_value(narration) n, round(sum(debit),2) tot
+  from v_lines where vclass not in ('SALE','PURCHASE','CREDIT_NOTE','DEBIT_NOTE','SUPPLIER_CLAIM') group by guid),
+t as (select *, coalesce(
+    nullif(regexp_extract(n, '^[0-9]{1,2} [A-Za-z]{3} [0-9]{4}\t[0-9]{1,2} [A-Za-z]{3} [0-9]{4}\t([A-Za-z0-9/-]{6,})\t', 1), ''),
+    nullif(regexp_extract(n, '(ORD-[0-9]{10,})', 1), ''),
+    nullif(regexp_extract(n, '(?i)\bch(?:q|eque)\.?\s*(?:no\.?)?\s*:?\s*([0-9]{5,})', 1), '')) bref from v),
+d as (select bref, tot, count(*) k, string_agg(vtype||' '||vno||' ('||strftime(vdate,'%d-%m-%Y')||')', '; ' order by vdate, vno) lst
+  from t where bref is not null and tot > 0 and guid not in (select guid from staff_voucher) group by bref, tot having count(*) > 1),
+x as (select t.*, d.k, d.lst, row_number() over (partition by t.bref, t.tot order by t.vdate, t.vno) rn from t join d using(bref, tot))
+select vdate, vtype, vno, party, null, bk, case when rn > 1 then tot end,
+  case when rn = 1 then 'First voucher' else 'Copy '||(rn-1) end||' of reference '||bref||' for '||tot||', which is on '||k||' different vouchers: '||left(lst,300)||
+  '. Check the bank or card statement: was the money received or paid once or '||k||' times? If once, the later voucher is a duplicate.'
+from x order by bref, rn;
+
+-- @check SN1 | ALL | Customer or supplier ledgers whose names look like the same party (new: meeting 04-Dec-2026)
+-- Names are compared after dropping capitals, spaces, punctuation and company endings (LLC, Ltd, FZE ...). A currency tag is kept:
+-- "Agoda - EUR" and "Agoda - USD" are two currency ledgers of one supplier by design; "HIGH STATE TRAVELS" and "High State Travels LLC" are not.
+-- Not a money item: it is a question for the ledger masters, so the closing balances are in the text only.
+with l as (select m.ledger, m.parent, m.primary_group, '' ccy,
+    regexp_replace(regexp_replace(lower(m.ledger),
+      '\b(llc|l\.l\.c|ltd|limited|pvt|private|fze|fzco|fzc|fz|llp|inc|co|company|the)\b', ' ', 'g'),
+      '[^a-z0-9]', '', 'g') k
+  from ledgers m where lower(m.primary_group) in ('sundry creditors','sundry debtors')
+    and upper(m.ledger) not in (select ledger from staff_ledger)),
+g as (select k, count(*) n, count(distinct primary_group) ng,
+    string_agg(ledger||' ['||primary_group||coalesce(', '||nullif(ccy,''),'')||']', '; ' order by ledger) nm
+  from l where length(k) >= 5 group by k having count(*) > 1)
+select null, 'Ledger master', null, l.ledger, l.parent, null, null,
+  g.n||' party ledgers look like the same name: '||left(g.nm,400)||'.'||
+  case when g.ng > 1 then ' One is a customer and another a supplier: that can be right (a party that both buys and sells), but confirm it.' else '' end||
+  coalesce(' Closing balance of this ledger: '||round(t.closing_cr-t.closing_dr,2)||' (plus = credit).','')||
+  ' Before merging, confirm they are the same legal entity, currency and reporting key; if they are, keep one ledger.'
+from l join g using(k) left join tb t on t.ledger = l.ledger order by k, l.ledger;

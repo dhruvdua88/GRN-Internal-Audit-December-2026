@@ -36,7 +36,7 @@ def line(n, d, vt, vno, party, narr, ledger, amt, line_no, co=DMC):
                 amount=amt, fc_currency=None, fc_amount=amt, line_no=line_no)
 
 
-def make(tmp: Path, co=DMC, drop=None, unbalanced=False):
+def make(tmp: Path, co=DMC, drop=None, unbalanced=False, extra=False):
     d1, d2 = date(2026, 9, 1), date(2026, 9, 2)
     rows, k = [], 0
 
@@ -72,12 +72,24 @@ def make(tmp: Path, co=DMC, drop=None, unbalanced=False):
     v(7, d2, "Journal", "J1", "", "", [("Office Rent", -300.0), ("Bank", 300.0 if not unbalanced else 299.0)])
     # staff advance journal with no narration: must be left out of every check
     v(8, d2, "Journal", "J2", "", "", [("Staff Advance - Ravi", -100.0), ("Bank", 100.0)])
+    led = list(LEDGERS)
+    if extra:   # meeting 04-Dec-2026 cases
+        # a journal quoting booking 2 (BC1 trail)
+        v(20, d2, "Journal", "J7", "", "supplier cost for GRN-2609-1002 paid by card", [("Office Rent", -10.0), ("Bank", 10.0)])
+        # a nil journal with no narration: JV2 would list it; it goes to the Zero-value items sheet instead
+        v(21, d2, "Journal", "J5", "", "", [("Office Rent", 0.0), ("Bank", 0.0)])
+        # one bank receipt entered twice (DP1)
+        bn = "02 Sep 2026\t02 Sep 2026\t033CMDB262450001\tCheque Deposit INSTRUMENT AMOUNT006602\t+75.00"
+        v(22, d2, "Receipt", "R1", "Agent A", bn, [("Bank", -75.0), ("Agent A", 75.0)])
+        v(23, d2, "Receipt", "R2", "Agent A", bn, [("Bank", -75.0), ("Agent A", 75.0)])
+        # the same supplier opened twice (SN1)
+        led.append(("HOTEL SUPPLIER LLC", "Suppliers", "Sundry Creditors"))
     db = pd.DataFrame(rows)
     lg = pd.DataFrame([dict(source_file="TrialBal.txt", period_from=d1, ledger=n, parent_group=p, primary_group=g, currency="AED",
                             bill_wise="No", opening=0.0, tally_col7=None, tally_col8=None, tally_col9=None, tally_col10=None,
-                            tally_col11=None, ledger_guid=f"{co}-{i:08x}") for i, (n, p, g) in enumerate(LEDGERS)])
+                            tally_col11=None, ledger_guid=f"{co}-{i:08x}") for i, (n, p, g) in enumerate(led)])
     mv = db.groupby("ledger").agg(debit=("debit", "sum"), credit=("credit", "sum"), lines=("ledger", "size")).reset_index()
-    tb = pd.DataFrame([dict(nature="Balance Sheet", primary_group=g, parent_group=p, ledger=n) for n, p, g in LEDGERS]).merge(mv, on="ledger", how="left")
+    tb = pd.DataFrame([dict(nature="Balance Sheet", primary_group=g, parent_group=p, ledger=n) for n, p, g in led]).merge(mv, on="ledger", how="left")
     tb[["debit", "credit"]] = tb[["debit", "credit"]].fillna(0.0)
     tb["lines"] = tb["lines"].fillna(0).astype("int64")
     tb["opening_dr"] = 0.0
@@ -128,9 +140,9 @@ def test_report_built_with_expected_findings(tmp_path):
     assert "Checks that could not run" not in refs["6. Audit checks run"].detail
     wb = openpyxl.load_workbook(res.excel)
     names = wb.sheetnames
-    assert names[:7] == ["How to read this", "Top findings", "Summary", "Findings", "How each check works", "Understand each check",
-                         "Tested - nothing found"]
-    found = {n.split(" ", 1)[1] for n in names[7:]}
+    assert names[:8] == ["How to read this", "Top findings", "Summary", "Findings", "Management responses", "How each check works",
+                         "Understand each check", "Tested - nothing found"]
+    found = {n.split(" ", 1)[1] for n in names if re.match(r"^F\d\d ", n)}
     gu = wb["Understand each check"]
     text = [str(gu.cell(r, 1).value or "") + " " + str(gu.cell(r, 2).value or "") for r in range(1, gu.max_row + 1)]
     assert not any(re.search(r"\{[a-z_]+\}", t) for t in text), "every limit placeholder is filled"
@@ -248,3 +260,65 @@ def test_date_range_narrows_the_audit(tmp_path):
 def test_date_range_outside_the_file_fails(tmp_path):
     res = IARunner([make(tmp_path)], CONFIG, out_root=tmp_path / "o", date_from="01-Oct-2026").run()
     assert res.status == "FAIL" and res.excel is None and "files hold 01-Sep-2026 to 02-Sep-2026" in res.checks[1].detail
+
+
+def _sheet(wb, word):
+    return wb[[n for n in wb.sheetnames if word.lower() in n.lower()][0]]
+
+
+def test_meeting_changes_04_dec_2026(tmp_path):
+    """BID / supplier reference on every item, response tracker, zero-value appendix, booking trail, DP1 and SN1."""
+    res = run(make(tmp_path, extra=True), tmp_path)
+    assert res.status in ("PASS", "WARN"), [(c.title, c.detail) for c in res.checks]
+    wb = openpyxl.load_workbook(res.excel)
+    bc1 = _sheet(wb, "Billed-no supplier")
+    head = [bc1.cell(12, j).value for j in range(1, 20)]
+    assert head[10:] == ["BID", "Supplier booking ref", "Classification", "Owner", "Management response", "Evidence / reference",
+                         "Status", "Carried forward from", "Item key"]
+    assert bc1.cell(13, 11).value == "(missing)" and bc1.cell(13, 12).value == "(missing)", "booking 2 has no BID and no supplier"
+    assert bc1.cell(13, 19).value and "TRAIL" in bc1.cell(13, 10).value and "J7" in bc1.cell(13, 10).value
+    assert {str(dv.sqref) for dv in bc1.data_validations.dataValidation} == {"M13", "Q13"}
+    jv2 = _sheet(wb, "no narration")
+    assert [jv2.cell(r, 4).value for r in range(13, jv2.max_row + 1)] == ["J1"], "the nil journal J5 left the finding"
+    z = wb["Zero-value items"]
+    assert [z.cell(r, 5).value for r in range(6, z.max_row + 1)] == ["J5"]
+    dp = _sheet(wb, "Same bank-card")
+    assert [dp.cell(r, 4).value for r in range(13, dp.max_row + 1)] == ["R1", "R2"] and dp.cell(13, 8).value is None
+    assert dp.cell(14, 8).value == 75.0 and "033CMDB262450001" in dp.cell(14, 10).value
+    sn = _sheet(wb, "Repeated party")
+    assert {sn.cell(r, 5).value for r in range(13, sn.max_row + 1)} == {"Hotel Supplier", "HOTEL SUPPLIER LLC"}
+    mr = wb["Management responses"]
+    assert mr.cell(5, 5).value == "Not yet classified" and mr.cell(6, 1).value
+    fd = wb["Findings"]
+    assert fd.cell(4, 12).value.startswith("Examples") and fd.cell(5, 12).value
+    bw = openpyxl.load_workbook(res.bid_excel)
+    bk = bw["Bookings"]
+    assert bk.cell(3, 2).value.startswith("=COUNTA(") and bk.cell(4, 11).value.startswith("=SUBTOTAL(109,"), "total rows written"
+    assert [bk.cell(6, j).value for j in (18, 19, 27)] == ["BID", "GRN", "Source vouchers"]
+    keys = {bk.cell(r, 1).value: r for r in range(7, bk.max_row + 1)}
+    r2 = keys["GRN-2609-1002"]
+    assert bk.cell(r2, 11).value == 500.0 and bk.cell(r2, 18).value == "(missing)" and bk.cell(r2, 22).value == 500.0
+    assert bk.cell(r2, 4).value.date() == date(2026, 9, 1) and "INV2627DMCC/102" in bk.cell(r2, 27).value
+    assert bw["Summary"].cell(15, 2).value == "=ROUND(B14-'Loss-making bookings'!O3,2)"
+    assert bw["Not linked to booking"].cell(3, 4).value.startswith("=SUM(")
+
+
+def test_responses_carried_forward(tmp_path):
+    folder = make(tmp_path, extra=True)
+    first = IARunner([folder], CONFIG, out_root=tmp_path / "m1").run()
+    wb = openpyxl.load_workbook(first.excel)
+    bc1, jv2 = _sheet(wb, "Billed-no supplier"), _sheet(wb, "no narration")
+    for ws, (cl, resp, st) in ((bc1, ("Timing difference", "supplier bill due next month", "Open")),
+                               (jv2, ("Genuine issue", "narration added in Tally", "Closed"))):
+        ws.cell(13, 13).value, ws.cell(13, 15).value, ws.cell(13, 17).value = cl, resp, st
+    prev = tmp_path / "previous.xlsx"
+    wb.save(prev)
+    nxt = IARunner([folder], CONFIG, out_root=tmp_path / "m2", date_from="02-Sep-2026", prev_report=prev).run()
+    assert nxt.status in ("PASS", "WARN")
+    wb2 = openpyxl.load_workbook(nxt.excel)
+    j = _sheet(wb2, "no narration")
+    assert (j.cell(13, 13).value, j.cell(13, 15).value, j.cell(13, 17).value) == ("Genuine issue", "narration added in Tally", "Closed")
+    assert j.cell(13, 18).value, "carried forward from the previous report"
+    cf = wb2["Carried forward"]
+    rows = [[cf.cell(r, c).value for c in (7, 10, 12, 14)] for r in range(6, cf.max_row + 1)]
+    assert rows == [["GRN-2609-1002", "Timing difference", "supplier bill due next month", "Open"]], "BC1 is dated 1 Sep: not in this report"

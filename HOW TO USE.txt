@@ -19,6 +19,26 @@ TALLY TB BUILDER - how to use
                         Period to audit: the tab shows the first and last date the files hold. Keep
                         "Whole file", pick a month from the list, or type your own From / To dates
                         (05-Sep-2026 or 05-09-2026). Closing balances are then as at the To date.
+                       Last report (optional): choose last month's IA report, with the management
+                       responses filled in. Each response is copied to the same item in the new
+                       report; items still open that no longer appear go to "Carried forward".
+
+   Working through the IA report with management (meeting of 04-Dec-2026):
+   - Every finding sheet (F01 ...) has columns to fill in: Classification (Genuine issue / Valid
+     practice / Timing difference / Reference or mapping error), Owner, Management response,
+     Evidence / reference, Status (Open / Closed). "Management responses" counts them per finding.
+   - Each item also shows its BID, the supplier booking reference ("(missing)" when a booking
+     voucher has none) and an Item key - the key that lets the next report find the same item.
+   - "Findings" and "Top findings" list the largest items of each finding to discuss first.
+   - Items of zero value are moved to "Zero-value items", so the finding sheets hold only money.
+   - Cancellation / supplier-charge checks now show the trail: the other side outside the period,
+     and journals, receipts or payments that quote the same booking.
+   - New checks: F52 "Same bank-card reference" (one bank receipt or payment entered twice) and
+     F53 "Repeated party names" (one customer or supplier opened as two ledgers).
+   - The booking profit workbook now shows BID, GRN, bill currency, check-in, gross sales, credit
+     notes, gross cost, debit notes, commission passed on and the voucher numbers per booking.
+   - Speed: a full year-to-date file (Apr-Oct, about 1.1 million lines) takes about 25 seconds.
+     It used to take more than 15 minutes.
 
 3. Read the coloured results:
    GREEN  = all good.
@@ -47,6 +67,7 @@ For the administrator
   Teaching guide ("Understand each check"): ia_config\check_guide.json - every check with a query needs an entry.
   A new check goes at the END of checks.csv, so the finding numbers (F01, F02 ...) of the others never change.
   In checks.csv, amount_basis = balance marks a check whose amount is a closing balance, not an amount of the period.
+- Command line: .venv\Scripts\python ia_report.py "<TB Output folder>" [--month Sep-2026] [--prev "<last IA report>.xlsx"]
 - Tests: .venv\Scripts\python -m pytest -q
 - Repair: delete the .venv folder and double-click the .bat again.
 

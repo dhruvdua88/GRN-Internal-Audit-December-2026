@@ -21,12 +21,29 @@ if not exist ".venv\Scripts\pythonw.exe" (
     ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q --upgrade pip
     ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt
     if errorlevel 1 goto :fail
+    copy /y requirements.txt ".venv\requirements.installed" >nul
     echo. & echo  Setup complete.
+)
+
+rem ---- after an update: install what a newer version of the app needs (requirements.txt changed) ----
+fc /b requirements.txt ".venv\requirements.installed" >nul 2>nul
+if errorlevel 1 (
+    echo.
+    echo  Updating the app's components. This takes a minute, only once.
+    ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r requirements.txt
+    if errorlevel 1 goto :fail_update
+    copy /y requirements.txt ".venv\requirements.installed" >nul
 )
 
 rem ---- start the app (files dropped on this .bat are passed in) ----
 start "" ".venv\Scripts\pythonw.exe" "%~dp0app.py" %*
 exit /b 0
+
+:fail_update
+echo.
+echo  The update could not be installed. Check the internet connection and try again.
+pause
+exit /b 1
 
 :fail
 echo.

@@ -13,8 +13,10 @@ The whole period of the day book is treated as one audit period.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import threading
 import time
 import traceback
 import warnings
@@ -29,6 +31,7 @@ from openpyxl import Workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter as L
+from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.properties import Outline
 
 from tally_engine import Check, RunResult, fmt_d, load_config, money
@@ -49,6 +52,13 @@ STAFF_ADV_RE = re.compile(
     r"|(ADVANCE|ADVANCES|ADV\b\.?|LOAN|LOANS)\s*(TO|FOR|-|:)?\s*(THE\s+)?(STAFF|EMPLOYEE|EMPLOYEES|SALARY)|IMPREST", re.I)
 STAFF_GROUP_RE = re.compile(r"^\s*(STAFF|EMPLOYEES?)(\s+(DEBIT|DEBTORS?|RECEIVABLES?|DUES?))?\s*$", re.I)
 OUT_COLS = ["vdate", "vtype", "vno", "party", "ledger", "booking_key", "amount", "detail"]
+# Management response tracker on every detail sheet (meeting 04-Dec-2026: identify - validate - classify - resolve, carried forward
+# month to month). The columns are matched by their heading when a previous report is read back.
+RESP_COLS = ["Classification", "Owner", "Management response", "Evidence / reference", "Status"]
+CLASSES = ["Genuine issue", "Valid practice", "Timing difference", "Reference or mapping error"]
+STATUSES = ["Open", "Closed"]
+BOOKING_VTYPES = {"Booking", "Online Booking", "Online Purchase", "Sales", "Purchase", "Hotel-CN", "Hotel - CN", "Credit Note",
+                  "Debit Note", "Hotel-DN", "Hotel - DN"}
 
 
 # ----------------------------------------------------------------------------- input files
@@ -201,9 +211,11 @@ def file_dates(paths) -> tuple[date, date, list[tuple[str, date, date]]] | None:
 
 class IARunner:
     def __init__(self, paths, config_path: Path, progress=None, out_root: Path | None = None, cfg_dir: Path = CFG,
-                 date_from=None, date_to=None):
-        """date_from / date_to (date or text such as 05-Sep-2026) narrow the audit to part of the file's period; blank = whole file."""
+                 date_from=None, date_to=None, prev_report=None):
+        """date_from / date_to (date or text such as 05-Sep-2026) narrow the audit to part of the file's period; blank = whole file.
+        prev_report: an earlier IA report (.xlsx) whose management responses are carried forward to the same items."""
         self.date_from, self.date_to = parse_date(date_from), parse_date(date_to)
+        self.prev_report = Path(prev_report) if prev_report else None
         self.sub = False
         self.paths = expand_paths(paths)
         self.config = load_config(config_path)
@@ -233,7 +245,7 @@ class IARunner:
     def _run(self):
         P = self.progress
         P(0.02, "Reading the files")
-        if not self._gate_files():
+        if not self._gate_files() or not self._gate_previous():
             return
         self.con = con = duckdb.connect()
         for role, f in self.files.items():
@@ -246,15 +258,32 @@ class IARunner:
         view_sql, checks = load_checks(self.cfg_dir)
         con.execute(view_sql)
         self._gate_groups()
-        ex, status = self._run_checks(checks, P)
-        P(0.80, "Writing the internal audit report")
         out = self._out_dir()
         name = re.sub(r'[\\/:*?"<>|]', "-", f"{self.res.company} IA Report {fmt_d(self.res.period_from)} to {fmt_d(self.res.period_to)}.xlsx")
         bname = re.sub(r'[\\/:*?"<>|]', "-", f"{self.res.company} Booking Profit {fmt_d(self.res.period_from)} to {fmt_d(self.res.period_to)}.xlsx")
+        # Speed: the booking profit workbook needs only the booking tables, which exist now. Its data is read here and the file is
+        # written on a second thread while the checks run (the checks spend their time inside DuckDB, which releases Python's lock).
+        P(0.22, "Reading the bookings for the booking profit workbook")
+        bdata = booking_profit_data(con)
+        bid_err: list = []
+
+        def bid_job():
+            try:
+                write_booking_profit(out / bname, *bdata, self.res.company,
+                                     f"{fmt_d(self.res.period_from)} to {fmt_d(self.res.period_to)}", self.res.currency or "")
+            except BaseException as e:  # noqa: BLE001 - raised again on the main thread
+                bid_err.append(e)
+
+        bt = threading.Thread(target=bid_job, name="booking-profit", daemon=True)
+        bt.start()
+        ex, status = self._run_checks(checks, P)
+        P(0.80, "Writing the internal audit report")
         rep = Report(self, checks, ex, status)
         rep.write_ia(out / name)
-        P(0.92, "Writing the booking profit workbook")
-        rep.write_bid(out / bname)
+        P(0.92, "Finishing the booking profit workbook")
+        bt.join()
+        if bid_err:
+            raise bid_err[0]
         self.res.out_dir, self.res.excel, self.res.bid_excel = out, out / name, out / bname
         n_find = sum(1 for c in checks if status[c.cid][0] == "found")
         self.res.findings = n_find
@@ -264,6 +293,27 @@ class IARunner:
         con.close()
 
     # ------------------------------------------------------------------ gates
+    def _gate_previous(self) -> bool:
+        """Read the last IA report first, so a wrong or locked file stops the run before the long work starts."""
+        self.prev_data = ({}, [], "")
+        if not self.prev_report:
+            return True
+        try:
+            self.prev_data = self.read_previous()
+        except Exception as e:  # noqa: BLE001
+            self._add("Last IA report", "FAIL", f"{self.prev_report.name} could not be read ({type(e).__name__}: {e}).\n"
+                      "If it is open in Excel, close it. Otherwise choose an IA report made by this app, or clear the choice.")
+            return False
+        got, items, label = self.prev_data
+        answered = sum(1 for v in got.values() if any(v))
+        if not got:
+            self._add("Last IA report", "WARN", f"{self.prev_report.name} has no 'Item key' column, so no responses can be copied. "
+                      "Only IA reports made by this version of the app (December 2026 on) carry it.")
+        else:
+            self._add("Last IA report", "PASS", f"{label}: {len(got):,} items read, {answered:,} with a response, "
+                      f"{len(items):,} still open.")
+        return True
+
     def _gate_files(self) -> bool:
         seen: dict[str, list[InputFile]] = {}
         ignored = []
@@ -381,14 +431,18 @@ class IARunner:
     def _build_tables(self):
         con, r = self.con, self.res
         ccy = (r.currency or "XXX").upper()
-        con.execute(f"""create table lines as select
+        sel = f"""select
               voucher_date::date vdate, coalesce(voucher_type::varchar,'') vtype, coalesce(voucher_no::varchar,'') vno,
               coalesce(reference::varchar,'') vref, coalesce(party::varchar,'') party, coalesce(narration::varchar,'') narration,
               voucher_guid::varchar guid, coalesce(ledger::varchar,'') ledger, coalesce(dr_cr::varchar,'') drcr, line_no src_row,
               round(amount::double,2) amount, round(coalesce(debit::double,0),2) debit, round(coalesce(credit::double,0),2) credit,
               upper(coalesce(nullif(trim(fc_currency::varchar),''),'{ccy}')) fx_ccy, coalesce(fc_amount::double, amount::double) fx_amount
-            from raw_daybook where amount is not null and voucher_date::date between ? and ?""", [r.period_from, r.period_to])
-        con.execute("create table ledgers as select ledger::varchar ledger, any_value(parent_group::varchar) parent, any_value(primary_group::varchar) primary_group from raw_ledger group by 1")
+            from raw_daybook where amount is not null"""
+        con.execute(f"create table lines as {sel} and voucher_date::date between ? and ?", [r.period_from, r.period_to])
+        # lines_all: every line of the file, for the booking trail of BC1 / BC2 (a supplier entry dated outside the chosen dates)
+        con.execute(f"create table lines_all as {sel}" if self.sub else "create view lines_all as select * from lines")
+        con.execute("""create table ledgers as select ledger::varchar ledger, any_value(parent_group::varchar) parent,
+                       any_value(primary_group::varchar) primary_group, any_value(currency::varchar) currency from raw_ledger group by 1""")
         con.execute("""create table tb as select ledger::varchar ledger, nature::varchar nature, primary_group::varchar primary_group, parent_group::varchar parent_group, coalesce(opening_dr,0) opening_dr,
                        coalesce(opening_cr,0) opening_cr, coalesce(debit,0) debit, coalesce(credit,0) credit, coalesce(closing_dr,0) closing_dr,
                        coalesce(closing_cr,0) closing_cr, coalesce(lines,0) lines from raw_trial_balance""")
@@ -430,7 +484,8 @@ class IARunner:
 
     def _run_checks(self, checks: list[CheckDef], P):
         con = self.con
-        frames, status = [], {}
+        frames, status, zeros = [], {}, []
+        self.zero_only = set()
         runnable = [c for c in checks if self._applies(c) and not c.t("not_covered") and c.sql]
         errors = []
         for i, c in enumerate(checks):
@@ -457,6 +512,18 @@ class IARunner:
                 errors.append(f"{c.cid}: {status[c.cid][1]}")
                 continue
             df = self._drop_staff(df)
+            # Zero-value items (meeting 04-Dec-2026) leave the main report for an appendix sheet, kept for the record. Lists with no
+            # amount at all are not touched, and a check marked zero_items = keep (FX1: a wrong currency tag is a control failure
+            # even when the amount in the books is right) keeps them.
+            if len(df) and c.t("zero_items") != "keep":
+                z = df.amount.notna() & (df.amount.abs() < 0.005)
+                if z.any():
+                    zf = df[z].copy()
+                    zf.insert(0, "check_id", c.cid)
+                    zeros.append(zf)
+                    df = df[~z].reset_index(drop=True)
+                    if df.empty:
+                        self.zero_only.add(c.cid)
             pop = None
             if c.t("population_sql"):
                 try:
@@ -472,15 +539,84 @@ class IARunner:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FutureWarning)
             ex = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["check_id"] + OUT_COLS)
+            zx = pd.concat(zeros, ignore_index=True) if zeros else pd.DataFrame(columns=["check_id"] + OUT_COLS)
+        ex, self.zero = self._enrich(ex), self._enrich(zx)
         n_found = sum(1 for v in status.values() if v[0] == "found")
         det = (f"{len(runnable)} checks run, {n_found} with items, {len(ex):,} items listed. "
                f"{sum(1 for v in status.values() if v[0] == 'not_applicable')} checks are for other companies; "
                f"{sum(1 for v in status.values() if v[0] == 'not_covered')} need inputs these files do not have (contracts, gateways, group match). "
-               f"{self.staff_n} staff advance / imprest ledgers left out of every check.")
+               f"{self.staff_n} staff advance / imprest ledgers left out of every check."
+               + (f" {len(self.zero):,} zero-value items moved to the sheet 'Zero-value items'." if len(self.zero) else ""))
         if errors:
             det += "\n\nChecks that could not run:\n" + "\n".join(errors)
         self._add("6. Audit checks run", "WARN" if errors else "PASS", det)
         return ex, status
+
+    def _enrich(self, ex: pd.DataFrame) -> pd.DataFrame:
+        """Add the BID and supplier booking reference of each item (from its booking, or from its voucher's booking), and a stable
+        item key (check + voucher + party + ledger + booking) under which management responses are carried to the next report."""
+        ex = ex.copy()
+        for k in ("bid", "sref", "item_key"):
+            ex[k] = pd.Series(dtype=object)
+        if ex.empty:
+            return ex
+        vm = dict(self.con.execute("""select vtype||'|'||vno, any_value(booking_key) from v_vouchers where booking_key is not null
+                                      group by vtype, vno""").fetchall())
+        refs = {k: (b, s) for k, b, s in self.con.execute("select booking_key, bid, sref from booking_refs").fetchall()}
+        keys = [bk if isinstance(bk, str) and bk else vm.get(f"{vt}|{vn}") for bk, vt, vn in zip(ex.booking_key, ex.vtype, ex.vno)]
+        bid, sref = [], []
+        for k, vt, cid in zip(keys, ex.vtype, ex.check_id):
+            b, s_ = refs.get(k, (None, None)) if k else (None, None)
+            need = vt in BOOKING_VTYPES or cid == "BP3"
+            bid.append(b if b else ("(missing)" if need else None))
+            sref.append(s_ if s_ else ("(missing)" if need else None))
+        ex["bid"], ex["sref"] = bid, sref
+        raw = [f"{c}|{vt}|{vn}|{pa}|{le}|{bk}" for c, vt, vn, pa, le, bk in
+               zip(ex.check_id, ex.vtype, ex.vno, ex.party, ex.ledger, ex.booking_key)]
+        seen: dict[str, int] = {}
+        out = []
+        for r_ in raw:
+            h = hashlib.sha1(r_.encode("utf-8")).hexdigest()[:12].upper()
+            seen[h] = seen.get(h, 0) + 1
+            out.append(h if seen[h] == 1 else f"{h}-{seen[h]}")
+        ex["item_key"] = out
+        return ex
+
+    def read_previous(self) -> tuple[dict, list, str]:
+        """Responses of an earlier IA report: ({item key: [classification, owner, response, evidence, status]}, [open items], label)."""
+        from openpyxl import load_workbook
+        wb = load_workbook(self.prev_report, read_only=True, data_only=True)
+        label = self.prev_report.stem
+        try:
+            t = str(next(wb["How to read this"].iter_rows(min_row=1, max_row=1, values_only=True))[0] or "")
+            label = t.split(" - Internal audit - ", 1)[-1] or label
+        except (KeyError, StopIteration):
+            pass
+        got, items = {}, []
+        for ws in wb.worksheets:
+            if not re.match(r"^F\d{2} ", ws.title):
+                continue
+            rows = ws.iter_rows(min_row=1, values_only=True)
+            head, hi = None, 0
+            for hi, row in enumerate(rows, 1):
+                if row and "Item key" in row:
+                    head = [str(x or "") for x in row]
+                    break
+                if hi > 20:
+                    break
+            if not head:
+                continue
+            ix = {h: i for i, h in enumerate(head)}
+            for row in rows:
+                k = row[ix["Item key"]] if ix["Item key"] < len(row) else None
+                if not k:
+                    continue
+                resp = [row[ix[h]] if h in ix and ix[h] < len(row) else None for h in RESP_COLS]
+                got[str(k)] = resp
+                if any(resp) and str(resp[4] or "").strip().lower() != "closed":
+                    items.append({"sheet": ws.title, "key": str(k), "row": [row[i] if i < len(row) else None for i in range(10)], "resp": resp})
+        wb.close()
+        return got, items, label
 
     def _drop_staff(self, df: pd.DataFrame) -> pd.DataFrame:
         if df.empty:
@@ -616,6 +752,12 @@ class Report:
         d0, d1 = pd.Timestamp(self.res.period_from), pd.Timestamp(self.res.period_to)
         self.days = int((d1 - d0).days) + 1
         self.month_end = bool(pd.date_range(d0, d1, freq="D").is_month_end.any())    # does the period hold the last day of a month?
+        self.zero = getattr(run, "zero", pd.DataFrame(columns=["check_id"] + OUT_COLS))
+        self.prev, self.prev_open, self.prev_label = ({}, [], "")
+        if run.prev_report:
+            self.prev, prev_open, self.prev_label = getattr(run, "prev_data", None) or run.read_previous()
+            now = set(ex.item_key) if "item_key" in ex else set()
+            self.prev_open = [x for x in prev_open if x["key"] not in now]
         self.mat_pct = float(run.thr.get("materiality_pct", 1.0))
         self.floor = abs(self.margin) * self.mat_pct / 100.0
         self._fill_texts(run.thr)
@@ -654,9 +796,12 @@ class Report:
         wtop = wb.create_sheet("Top findings")
         ws = wb.create_sheet("Summary")
         wf = wb.create_sheet("Findings")
+        wr = wb.create_sheet("Management responses")
         wl = wb.create_sheet("How each check works")
         wu = wb.create_sheet(GUIDE)
         wno = wb.create_sheet("Tested - nothing found")
+        wcf = wb.create_sheet("Carried forward") if self.prev_label else None
+        wz = wb.create_sheet("Zero-value items") if len(self.zero) else None
         self.pos = {}
         for c in self.found:
             self._detail(wb, c)
@@ -667,6 +812,11 @@ class Report:
                      cell=f"A{self.grow[c.cid]}")
         self._summary(ws)
         self._findings(wf)
+        self._responses(wr)
+        if wcf is not None:
+            self._carried(wcf)
+        if wz is not None:
+            self._zero(wz)
         self._top(wtop)
         self._logic(wl)
         self._nothing(wno)
@@ -715,7 +865,12 @@ class Report:
         booking = (d.vtype == "Booking").all()
         header(w, self.HROW, ["No.", "Date", "Voucher type", "Voucher no.", "Party (customer)" if booking else "Party",
                               "Ledger (supplier)" if booking else "Ledger", "Booking ref", f"Amount ({self.ccy})",
-                              f"Amount without sign ({self.ccy})", "What is wrong"])
+                              f"Amount without sign ({self.ccy})", "What is wrong", "BID", "Supplier booking ref"]
+               + RESP_COLS + ["Carried forward from", "Item key"])
+        for j in range(13, 18):
+            w.cell(self.HROW, j).fill = PatternFill("solid", fgColor="375623")
+        put(w, self.HROW - 1, 13, "Management response - filled in by the accounts team (choose from the lists in Classification and Status)",
+            font=NOTE)
         big = n > 3000
         for i, row in enumerate(d.itertuples(index=False), D0):
             w.cell(i, 1, i - D0 + 1)
@@ -732,11 +887,25 @@ class Report:
                 w.cell(i, 8, round(float(a), 2)).number_format = self.MF
             w.cell(i, 9, f'=IF(H{i}="","",ABS(H{i}))').number_format = self.MF
             x = put(w, i, 10, row.detail or "Check this entry against the note at the top of this sheet.")
+            put(w, i, 11, row.bid)
+            put(w, i, 12, row.sref)
+            pr = self.prev.get(row.item_key)
+            if pr and any(v not in (None, "") for v in pr):
+                for j, v in enumerate(pr, 13):
+                    put(w, i, j, v)
+                put(w, i, 18, self.prev_label)
+            put(w, i, 19, row.item_key)
             if not big:
                 x.alignment = WRAP
                 height(w, i, row.detail, 75, hi=150)
-        widths(w, [7, 12, 20, 24, 34, 30, 22, 18, 18, 80])
-        w.auto_filter.ref = f"A{self.HROW}:J{dn}"
+        dv = DataValidation(type="list", formula1='"' + ",".join(CLASSES) + '"', allow_blank=True)
+        dv2 = DataValidation(type="list", formula1='"' + ",".join(STATUSES) + '"', allow_blank=True)
+        w.add_data_validation(dv)
+        w.add_data_validation(dv2)
+        dv.add(f"M{D0}:M{dn}")
+        dv2.add(f"Q{D0}:Q{dn}")
+        widths(w, [7, 12, 20, 24, 34, 30, 22, 18, 18, 80, 12, 20, 24, 14, 44, 24, 10, 22, 16])
+        w.auto_filter.ref = f"A{self.HROW}:S{dn}"
         w.print_title_rows = f"{self.HROW}:{self.HROW}"
         top = sum(w.row_dimensions[k].height or 15 for k in range(1, self.HROW + 1))
         if n > 20 and top <= 330:      # keep the headings in view on a long list, unless the notes above would fill the screen
@@ -829,17 +998,108 @@ class Report:
         put(wf, 1, 1, f"{self.name} - {self.period} - Findings: what we found, why it matters and what to do", font=T1)
         link(wf, 2, 1, "Summary", "<< Back to Summary")
         header(wf, 4, ["Ref", "Area", "Observation (what we found)", "Why it matters", "Items", "Amount of the items listed - net",
-                       "Value of items (ignoring sign)", "What the amount shows", "Recommended action", "Priority", "Detail"])
+                       "Value of items (ignoring sign)", "What the amount shows", "Recommended action", "Priority", "Detail",
+                       "Examples to discuss (largest items)"])
         for i, c in enumerate(self._sorted_found(), 5):
             vals = [self.ref[c.cid], c.t("area"), c.t("observation"), c.t("why_it_matters"), self._items(c), self._impact(c, "H"),
                     self._impact(c, "I"), c.t("amount_shows"), c.t("recommendation"), c.t("priority")]
             for j, v in enumerate(vals, 1):
                 put(wf, i, j, v, align=WRAP, fmt=CNT if j == 5 else (self.MF if j in (6, 7) else None))
             link(wf, i, 11, self.pos[c.cid][0], f"Open {self.ref[c.cid]}").alignment = WRAP
+            put(wf, i, 12, self._examples(c), align=WRAP)
             longest = max(len(str(vals[k])) / w for k, w in ((2, 48), (3, 48), (7, 28), (8, 48)))
             wf.row_dimensions[i].height = min(400, max(45, 15 * (int(longest) + 1)))
-        widths(wf, [7, 20, 50, 50, 10, 20, 20, 30, 50, 10, 16])
+        widths(wf, [7, 20, 50, 50, 10, 20, 20, 30, 50, 10, 16, 60])
         wf.freeze_panes = "A5"
+
+    def _examples(self, c, n=3):
+        """Two to four real items to discuss at the meeting: the largest by amount (the first ones for a list with no amounts)."""
+        d = self.ex[self.ex.check_id == c.cid].copy()
+        d["_a"] = pd.to_numeric(d.amount, errors="coerce").abs()
+        d = d.sort_values("_a", ascending=False, na_position="last", kind="stable").head(n if len(d) > n else len(d))
+        out = []
+        for x in d.itertuples(index=False):
+            bits = list(dict.fromkeys(v.strip() for v in (x.vno, x.booking_key, x.party) if isinstance(v, str) and v.strip()))
+            if isinstance(x.bid, str) and x.bid not in ("(missing)",) and f"BID-{x.bid}" not in bits:
+                bits.append(f"BID {x.bid}")
+            amt = f" ({self.ccy} {float(x.amount):,.2f})" if pd.notna(x.amount) else ""
+            out.append(" / ".join(bits[:3]) + amt)
+        return "; ".join(out)
+
+    def _responses(self, w):
+        """One line per finding: how many items the accounts team has classified, and how, read live from the detail sheets."""
+        put(w, 1, 1, f"{self.name} - {self.period} - Management responses: where each finding stands", font=T1)
+        link(w, 2, 1, "Summary", "<< Back to Summary")
+        steps = ("How exceptions are closed: 1. Identify - the check lists the item. 2. Validate - look at a sample in the booking portal and in "
+                 "Tally. 3. Classify - on the detail sheet choose Genuine issue, Valid practice, Timing difference, or Reference or mapping error, "
+                 "and fill in the owner, the response and the evidence. 4. Resolve - correct the genuine issues; set Status to Closed only when "
+                 "the evidence is on file. Example: of five items flagged, three follow the agreed policy - keep their evidence, and put the "
+                 "corrective action on the other two. Next month, build the report with this file as the 'previous report': every "
+                 "response is copied to the same item, and open items that are no longer listed appear on the sheet 'Carried forward'.")
+        put(w, 3, 1, steps, align=WRAP)
+        w.merge_cells("A3:M3")
+        w.row_dimensions[3].height = 75
+        hd = ["Ref", "Finding", "Priority", "Items", "Not yet classified"] + CLASSES + ["Open", "Closed", "Carried forward from last report", "Detail"]
+        header(w, 5, hd)
+        r = 6
+        for c in self._sorted_found():
+            sh, a, b = self.pos[c.cid]
+            rg = lambda col: f"{q(sh)}!${col}${a}:${col}${b}"  # noqa: E731
+            vals = [self.ref[c.cid], c.t("short_name") or c.title, c.t("priority"), self._items(c),
+                    f"={q(sh)}!$G${self.TROW}-COUNTA({rg('M')})"] + \
+                   [f'=COUNTIF({rg("M")},"{k}")' for k in CLASSES] + \
+                   [f'=COUNTIF({rg("Q")},"Open")', f'=COUNTIF({rg("Q")},"Closed")', f"=COUNTA({rg('R')})"]
+            for j, v in enumerate(vals, 1):
+                put(w, r, j, v, fmt=CNT if j >= 4 else None, align=WRAP if j == 2 else TOP)
+            link(w, r, len(vals) + 1, sh, f"Open {self.ref[c.cid]}")
+            r += 1
+        if r > 6:
+            put(w, r, 2, "All findings", font=B)
+            for j in range(4, 13):
+                put(w, r, j, f"=SUM({L(j)}6:{L(j)}{r - 1})", fmt=CNT, font=B, fill=SUBF)
+        widths(w, [7, 32, 9, 9, 12, 12, 12, 12, 14, 9, 9, 14, 12])
+        w.freeze_panes = "C6"
+
+    def _carried(self, w):
+        """Open items of the previous report that this report no longer lists."""
+        put(w, 1, 1, f"{self.name} - {self.period} - Carried forward: open items of the previous report ({self.prev_label}) not listed now", font=T1)
+        link(w, 2, 1, "Summary", "<< Back to Summary")
+        put(w, 3, 1, "These items had a response that was not 'Closed' in the previous report, and this report does not list them. Either they were "
+                     "put right, or they fall outside this report's period. Confirm which, with the evidence, before treating them as closed. Items "
+                     "still listed in this report carry their response on their detail sheet (column 'Carried forward from').", align=WRAP)
+        w.merge_cells("A3:N3")
+        w.row_dimensions[3].height = 45
+        header(w, 5, ["Previous sheet", "Date", "Voucher type", "Voucher no.", "Party", "Ledger", "Booking ref", f"Amount ({self.ccy})",
+                      "What was wrong"] + RESP_COLS + ["Item key"])
+        for i, x in enumerate(self.prev_open, 6):
+            row = x["row"]
+            for j, v in enumerate([x["sheet"]] + [row[k] for k in (1, 2, 3, 4, 5, 6, 7, 9)] + list(x["resp"]) + [x["key"]], 1):
+                if isinstance(v, datetime):
+                    v = v.date()
+                put(w, i, j, v, fmt=DATEF if j == 2 else (self.MF if j == 8 else None))
+        if not self.prev_open:
+            put(w, 6, 1, "None: every open item of the previous report is listed again in this report, or none was open.")
+        widths(w, [24, 12, 18, 20, 30, 28, 20, 16, 60, 18, 14, 40, 22, 10, 16])
+        w.freeze_panes = "A6"
+
+    def _zero(self, w):
+        """Zero-value items kept for the record, out of the main report (meeting 04-Dec-2026)."""
+        put(w, 1, 1, f"{self.name} - {self.period} - Zero-value items (kept for the record)", font=T1)
+        link(w, 2, 1, "Summary", "<< Back to Summary")
+        put(w, 3, 1, "Items the checks listed whose amount is nil. They have no financial effect, so they are left out of the findings and their "
+                     "totals. They are kept here in case one points to a control failure of its own (an entry posted and reversed in full, a "
+                     "booking with nil sale and nil cost).", align=WRAP)
+        w.merge_cells("A3:K3")
+        w.row_dimensions[3].height = 45
+        header(w, 5, ["Finding", "Check", "Date", "Voucher type", "Voucher no.", "Party", "Ledger", "Booking ref", "What the check said", "BID",
+                      "Supplier booking ref"])
+        for i, x in enumerate(self.zero.itertuples(index=False), 6):
+            for j, v in enumerate([self.ref.get(x.check_id, ""), self.by[x.check_id].t("short_name") if x.check_id in self.by else x.check_id,
+                                   x.vdate, x.vtype, x.vno, x.party, x.ledger, x.booking_key, x.detail, x.bid, x.sref], 1):
+                put(w, i, j, v, fmt=DATEF if j == 3 else None)
+        widths(w, [8, 26, 12, 18, 22, 30, 28, 20, 80, 12, 18])
+        w.auto_filter.ref = f"A5:K{max(6, 5 + len(self.zero))}"
+        w.freeze_panes = "A6"
 
     def _value(self, c):
         d = self.ex[self.ex.check_id == c.cid].amount
@@ -921,7 +1181,7 @@ class Report:
         put(w, r, 1, "3. Top findings, by priority and then by size", font=B)
         r += 1
         header(w, r, ["Rank", "Finding", "What we found", "Items", f"Value of items ({self.ccy})", "% of booking margin", "Priority",
-                      "Why it matters", "Suggested action", "Detail"])
+                      "Why it matters", "Suggested action", "Detail", "Examples to discuss (largest items)"])
         r += 1
         main = sorted(self._main(), key=lambda c: (PRI.get(c.t("priority"), 3), -self._value(c)))
         for k, c in enumerate(main, 1):
@@ -932,6 +1192,7 @@ class Report:
                 put(w, r, j, x, align=WRAP, fmt=CNT if j == 4 else (self.MF if j == 5 else (PCT if j == 6 else None)),
                     font=B if j in (2, 5) else None)
             link(w, r, 10, self.pos[c.cid][0], f"Open {self.ref[c.cid]}").alignment = WRAP
+            put(w, r, 11, self._examples(c), align=WRAP)
             w.row_dimensions[r].height = min(400, max(60, 15 * (int(max(len(c.t("finding")) / 52, len(c.t("why_it_matters")) / 46,
                                                                      len(c.t("recommendation")) / 40)) + 1)))
             r += 1
@@ -967,7 +1228,7 @@ class Report:
                 w.merge_cells(start_row=r, start_column=2, end_row=r, end_column=9)
                 height(w, r, txt, 150, lo=30)
                 r += 1
-        widths(w, [7, 30, 52, 16, 18, 14, 9, 46, 46, 16])
+        widths(w, [7, 30, 52, 16, 18, 14, 9, 46, 46, 16, 55])
 
     def _guide(self, w):
         """One teaching block per check, in question-first order. Each answer sits in a collapsed row under its question:
@@ -1118,7 +1379,15 @@ class Report:
                  (f"{GUIDE}: for someone learning the audit. Each check is taught through questions - why we check it, how the "
                   "rule is built, a case to try and a real item from this period. Answers are folded away: think first, then click + to open.", None),
                  ("Tested - nothing found: the checks that listed nothing, and the checks not run for this company and why.", None),
-                 ("F01, F02 ...: one sheet per finding, with every item listed. The number of a finding is fixed: F05 is always the same check.", None),
+                 ("Management responses: for each finding, how many items the accounts team has classified (genuine issue, valid practice, "
+                  "timing difference, reference or mapping error) and how many are open or closed. It counts the answers typed on the detail sheets.", None),
+                 ("F01, F02 ...: one sheet per finding, with every item listed. The number of a finding is fixed: F05 is always the same check. "
+                  "Each item shows its BID and supplier booking reference ('(missing)' when the books carry none) and has columns for the "
+                  "management response: Classification, Owner, Management response, Evidence / reference and Status.", None),
+                 ("Carried forward (only when a previous report was given): open items of last month's report that this report no longer lists. "
+                  "Responses to items listed again are copied onto their detail sheet.", None),
+                 ("Zero-value items: items whose amount is nil, kept for the record and left out of the findings.", None),
+                 ("Findings and Top findings name two or three of the largest items of each finding, to start the discussion with real cases.", None),
                  ("", None), ("How to read the amounts", B),
                  ("Amounts carry the sign of the books: income and credits are positive, costs and debits are negative.", None),
                  ("'Net' adds the amounts with their signs; 'Value of items (ignoring sign)' adds them as if all were positive.", None),
@@ -1143,193 +1412,346 @@ class Report:
 
     # ---------------------------------------------------------------- BID workbook
     def write_bid(self, path: Path):
-        ccy, MF = self.ccy, self.MF
-        det = self.con.execute("""select booking_key, coalesce(customer,'(no customer recorded)') customer, coalesce(supplier,'(no supplier recorded)') supplier,
-            first_date, last_date, n_sale, n_purchase, n_cn, n_dn, n_other, round(revenue,2) revenue, round(other_direct_income,2) odi,
-            round(supplier_cost,2) supplier_cost, round(direct_cost,2) direct_cost, round(margin,2) margin, round(fx,2) fx,
-            (margin<-0.5 and revenue>0 and supplier_cost<-0.005) is_loss from v_booking_pl order by margin, booking_key""").df()
-        BH = ["Booking ref", "Customer", "Supplier", "First entry date", "Last entry date", "Sales invoices", "Supplier purchases", "Credit notes",
-              "Debit notes", "Other entries", f"Sales value ({ccy})", "Other booking income (fees, round-off, rebooking)", "Supplier cost",
-              "Other booking costs (discount, commission shared, platform fee)", "Margin", "Margin % of sales", "Exchange difference (not in margin)"]
-        BW = [24, 36, 32, 13, 13, 10, 11, 9, 9, 9, 18, 18, 18, 18, 18, 11, 18]
-        wb = Workbook()
-        hb = wb.active
-        hb.title = "How to read this"
-        s = wb.create_sheet("Summary")
+        write_booking_profit(path, *booking_profit_data(self.con), self.name, self.period, self.ccy)
 
-        def booking_sheet(title, df, heading):
-            w = wb.create_sheet(title)
-            n = len(df)
-            a = 7
-            b = a + max(n, 1) - 1
-            link(w, 1, 1, "Summary", "<< Back to Summary")
-            put(w, 1, 3, heading, font=T1)
-            put(w, 3, 1, "Total - all rows", font=B)
-            put(w, 4, 1, "Total - rows showing (changes when you filter)", font=B)
-            for rr, fc, fs in ((3, "COUNTA({})", "SUM({})"), (4, "SUBTOTAL(103,{})", "SUBTOTAL(109,{})")):
-                put(w, rr, 2, "=" + fc.format(f"A{a}:A{b}") + '&" bookings"', font=B, fill=SUBF)
-                for j in (11, 12, 13, 14, 15, 17):
-                    put(w, rr, j, "=" + fs.format(f"{L(j)}{a}:{L(j)}{b}"), font=B, fmt=MF, fill=SUBF)
-                put(w, rr, 16, f"=IF(K{rr}=0,0,O{rr}/K{rr})", font=B, fmt=PCT, fill=SUBF)
-            header(w, 6, BH)
-            for i, row in enumerate(df.itertuples(index=False), a):
-                put(w, i, 1, row.booking_key)
-                put(w, i, 2, row.customer)
-                put(w, i, 3, row.supplier)
-                for j, v in ((4, row.first_date), (5, row.last_date)):
-                    v = clean(v)
-                    if v is not None:
-                        w.cell(i, j, v).number_format = DATEF
-                for j, v in ((6, row.n_sale), (7, row.n_purchase), (8, row.n_cn), (9, row.n_dn), (10, row.n_other)):
-                    w.cell(i, j, int(v))
-                for j, v in ((11, row.revenue), (12, row.odi), (13, row.supplier_cost), (14, row.direct_cost), (15, row.margin), (17, row.fx)):
-                    w.cell(i, j, float(v)).number_format = MF
-                w.cell(i, 16, f'=IF(K{i}>0,O{i}/K{i},"")').number_format = PCT
-            widths(w, BW)
-            w.freeze_panes = "B7"
-            w.auto_filter.ref = f"A6:Q{b}"
-            return a, b
 
-        a, b = booking_sheet("Bookings", det, f"{self.name} - every booking with entries in {self.period} ({ccy}), lowest margin first")
-        booking_sheet("Loss-making bookings", det[det.is_loss], f"{self.name} - bookings that made a loss in {self.period} ({ccy}), biggest loss first")
-        put(wb["Loss-making bookings"], 2, 3, "Listed when the booking has a sale and a supplier cost and its margin is a loss of more than 0.50 (same rule as finding BP1).", font=NOTE)
-        BK = lambda col: f"Bookings!${col}${a}:${col}${b}"  # noqa: E731
+# ----------------------------------------------------------------------------- booking profit workbook
+def booking_profit_data(con):
+    """The two tables behind the booking profit workbook (DuckDB work; the writing that follows is Python work)."""
+    det = con.execute("""
+        with g as (select booking_key,
+            sum(case when cls='REVENUE' and vclass='SALE' then amount else 0 end) gross_sales,
+            sum(case when cls='REVENUE' and vclass='CREDIT_NOTE' then amount else 0 end) cn_value,
+            sum(case when cls='SUPPLIER_COST' and vclass='PURCHASE' then amount else 0 end) gross_cost,
+            sum(case when cls='SUPPLIER_COST' and vclass in ('DEBIT_NOTE','SUPPLIER_CLAIM') then amount else 0 end) dn_value,
+            sum(case when ledger ilike 'Booking.com comm sharing' then amount else 0 end) comm_shared,
+            arg_max(fx_ccy, abs(amount)) filter (where cls='DEBTOR') bill_ccy,
+            min(checkin_of(narration)) filter (where vclass='SALE') checkin,
+            left(string_agg(distinct vtype||' '||vno, ', ' order by vtype||' '||vno), 250) vnos
+          from v_lines where booking_key is not null group by 1)
+        select p.booking_key, coalesce(p.customer,'(no customer recorded)') customer, coalesce(p.supplier,'(no supplier recorded)') supplier,
+            p.first_date, p.last_date, p.n_sale, p.n_purchase, p.n_cn, p.n_dn, p.n_other, round(p.revenue,2) revenue,
+            round(p.other_direct_income,2) odi, round(p.supplier_cost,2) supplier_cost, round(p.direct_cost,2) direct_cost,
+            round(p.margin,2) margin, round(p.fx,2) fx, (p.margin<-0.5 and p.revenue>0 and p.supplier_cost<-0.005) is_loss,
+            r.bid, r.grn, g.bill_ccy, g.checkin, round(g.gross_sales,2) gross_sales, round(g.cn_value,2) cn_value,
+            round(g.gross_cost,2) gross_cost, round(g.dn_value,2) dn_value, round(g.comm_shared,2) comm_shared, g.vnos
+        from v_booking_pl p left join booking_refs r using(booking_key) left join g using(booking_key)
+        order by p.margin, p.booking_key""").df()
+    nl = con.execute("""select ledger, cls, count(*) n, round(sum(amount),2) amount from v_lines where booking_key is null
+        and cls in ('REVENUE','OTHER_DIRECT_INCOME','SUPPLIER_COST','DIRECT_COST') group by 1,2 order by abs(sum(amount)) desc, ledger""").df()
+    return det, nl
 
-        def party_sheet(title, col, label, heading, sort_col, asc):
-            w = wb.create_sheet(title)
-            g = det.assign(k=det[label].str.upper()).groupby("k", sort=False).agg(nm=(label, "first"), sv=(sort_col, "sum")).sort_values("sv", ascending=asc)
-            n = len(g)
-            r0 = 7
-            r1 = r0 + max(n, 1) - 1
-            link(w, 1, 1, "Summary", "<< Back to Summary")
-            put(w, 1, 3, heading, font=T1)
-            put(w, 2, 3, "Every figure is a formula over the Bookings sheet. Where one booking names more than one party, the names are joined with ';'.", font=NOTE)
-            put(w, 3, 1, "Total - all rows", font=B)
-            put(w, 4, 1, "Total - rows showing (changes when you filter)", font=B)
-            for rr, fn in ((3, "SUM({})"), (4, "SUBTOTAL(109,{})")):
-                for j in (2, 3, 4, 5, 7, 8):
-                    put(w, rr, j, "=" + fn.format(f"{L(j)}{r0}:{L(j)}{r1}"), font=B, fmt=CNT if j in (2, 7) else MF, fill=SUBF)
-                put(w, rr, 6, f"=IF(C{rr}=0,0,E{rr}/C{rr})", font=B, fmt=PCT, fill=SUBF)
-            header(w, 6, [label.capitalize(), "Bookings", f"Sales value ({ccy})", "Supplier cost", "Margin", "Margin % of sales",
-                          "Loss-making bookings", "Value of those losses"])
-            for i, nm in enumerate(g.nm, r0):
-                put(w, i, 1, nm)
-                N = BK(col)
-                if re.search(r"[*?~]", nm) or len(nm) > 250:       # SUMIFS treats * ? ~ as wildcards and stops at 255 characters
-                    m_ = f"({N}=$A{i})"
-                    ls = f'*({BK("O")}<-0.5)*({BK("K")}>0)*({BK("M")}<0)'
-                    f = [f"=SUMPRODUCT(--{m_})", f"=SUMPRODUCT({m_}*{BK('K')})", f"=SUMPRODUCT({m_}*{BK('M')})", f"=SUMPRODUCT({m_}*{BK('O')})",
-                         None, f"=SUMPRODUCT({m_}{ls})", f"=SUMPRODUCT({m_}{ls}*{BK('O')})"]
-                else:
-                    c = f'"="&$A{i}'
-                    f = [f"=COUNTIFS({N},{c})", f"=SUMIFS({BK('K')},{N},{c})", f"=SUMIFS({BK('M')},{N},{c})", f"=SUMIFS({BK('O')},{N},{c})", None,
-                         f'=COUNTIFS({N},{c},{BK("O")},"<-0.5",{BK("K")},">0",{BK("M")},"<0")',
-                         f'=SUMIFS({BK("O")},{N},{c},{BK("O")},"<-0.5",{BK("K")},">0",{BK("M")},"<0")']
-                f[4] = f"=IF(C{i}=0,0,E{i}/C{i})"
-                for j, ff in enumerate(f, 2):
-                    w.cell(i, j, ff).number_format = CNT if j in (2, 7) else (PCT if j == 6 else MF)
-            widths(w, [48, 11, 20, 20, 20, 12, 13, 20])
-            w.freeze_panes = "B7"
-            w.auto_filter.ref = f"A6:H{r1}"
-            return r0, n
 
-        c0, cn = party_sheet("By customer", "B", "customer", f"{self.name} - profit by customer - {self.period} ({ccy}), largest sales first", "revenue", False)
-        s0, sn = party_sheet("By supplier", "C", "supplier", f"{self.name} - profit by supplier - {self.period} ({ccy}), largest cost first", "supplier_cost", True)
-        CLS = {"REVENUE": "Sales", "OTHER_DIRECT_INCOME": "Other booking income", "SUPPLIER_COST": "Supplier cost", "DIRECT_COST": "Commission shared / platform cost"}
-        nl = self.con.execute("""select ledger, cls, count(*) n, round(sum(amount),2) amount from v_lines where booking_key is null
-            and cls in ('REVENUE','OTHER_DIRECT_INCOME','SUPPLIER_COST','DIRECT_COST') group by 1,2 order by abs(sum(amount)) desc, ledger""").df()
-        wn = wb.create_sheet("Not linked to booking")
-        n0 = 7
-        n1 = n0 + max(len(nl), 1) - 1
-        link(wn, 1, 1, "Summary", "<< Back to Summary")
-        put(wn, 1, 3, f"{self.name} - sales and cost entries with no booking reference - {self.period} ({ccy})", font=T1)
-        put(wn, 2, 3, "These entries carry no BID, GRN or invoice reference in the narration, so they are in no booking. Entry-by-entry list: "
-                      "finding BP3 in the internal audit file.", font=NOTE)
-        put(wn, 3, 1, "Total - all rows", font=B)
-        put(wn, 4, 1, "Total - rows showing (changes when you filter)", font=B)
-        for rr, fn in ((3, "SUM({})"), (4, "SUBTOTAL(109,{})")):
-            put(wn, rr, 3, "=" + fn.format(f"C{n0}:C{n1}"), font=B, fmt=CNT, fill=SUBF)
-            put(wn, rr, 4, "=" + fn.format(f"D{n0}:D{n1}"), font=B, fmt=MF, fill=SUBF)
-        header(wn, 6, ["Ledger", "Type of entry", "Number of entry lines", f"Amount ({ccy})"])
-        for i, row in enumerate(nl.itertuples(index=False), n0):
-            put(wn, i, 1, row.ledger)
-            put(wn, i, 2, CLS.get(row.cls, row.cls))
-            wn.cell(i, 3, int(row.n)).number_format = CNT
-            wn.cell(i, 4, float(row.amount)).number_format = MF
-        widths(wn, [48, 32, 14, 20])
-        wn.freeze_panes = "A7"
-        wn.auto_filter.ref = f"A6:D{n1}"
+def write_booking_profit(path: Path, det: pd.DataFrame, nl: pd.DataFrame, name: str, period: str, ccy: str):
+    """Booking-wise profit workbook. Written with xlsxwriter in streaming mode; the large booking table is built as worksheet XML
+    by _booking_rows_xml (a seven-month DMCC file has some 170,000 bookings: openpyxl took about 40 seconds for this file).
+    Every total is still a formula over the Bookings sheet; each formula also carries its value, so the file shows figures even
+    before Excel recalculates."""
+    import xlsxwriter
 
-        # ---- Summary
-        put(s, 1, 1, f"{self.name} - Booking-wise profit - {self.period} ({ccy}) - Summary", font=T1)
-        put(s, 2, 1, "Margin = sales value + other booking income - supplier cost - other booking costs; exchange differences are shown "
-                     "separately and are not part of margin.")
-        link(s, 3, 1, "How to read this", "New to this file? Open 'How to read this'")
-        header(s, 5, ["Key figures for the period", "Amount", "Where to see the detail"])
-        R = lambda col: f"Bookings!{col}{a}:{col}{b}"  # noqa: E731
-        rows = [("Number of bookings", f"=COUNTA({R('A')})", CNT, "Bookings"),
-                ("Sales value", f"=SUM({R('K')})", MF, "Bookings"),
-                ("Other booking income (service fee, round-off, rebooking)", f"=SUM({R('L')})", MF, "Bookings"),
-                ("Supplier cost (shown as a negative number)", f"=SUM({R('M')})", MF, "Bookings"),
-                ("Other booking costs: discount, commission shared, platform fee (negative)", f"=SUM({R('N')})", MF, "Bookings"),
-                ("Margin on bookings", f"=SUM({R('O')})", MF, "Bookings"),
-                ("Margin % of sales value", "=IF(B7=0,0,B11/B7)", PCT, None),
-                ("Number of loss-making bookings", f'=COUNTIFS({R("O")},"<-0.5",{R("K")},">0",{R("M")},"<0")', CNT, "Loss-making bookings"),
-                ("Value of those losses", f'=SUMIFS({R("O")},{R("O")},"<-0.5",{R("K")},">0",{R("M")},"<0")', MF, "Loss-making bookings"),
-                ("Cross-check: line above less the Loss-making bookings sheet total (should be zero)", "=ROUND(B14-'Loss-making bookings'!O3,2)", MF, None),
-                ("Exchange differences on bookings (not part of margin)", f"=SUM({R('Q')})", MF, "Bookings"),
-                ("Sales and cost entries not linked to any booking", "='Not linked to booking'!D3", MF, "Not linked to booking"),
-                ("Total trading result in the day book (margin on bookings + entries not linked)", "=B11+B17", MF, None)]
-        for i, (lab, f, fmt, tgt) in enumerate(rows, 6):
-            bold = B if lab == "Margin on bookings" else None
-            put(s, i, 1, lab, align=WRAP, font=bold)
-            put(s, i, 2, f, fmt=fmt, font=bold)
-            if tgt:
-                link(s, i, 3, tgt, f"Open {tgt}")
-        r = 6 + len(rows) + 1
+    BH = ["Booking ref", "Customer", "Supplier", "First entry date", "Last entry date", "Sales invoices", "Supplier purchases", "Credit notes",
+          "Debit notes", "Other entries", f"Sales value ({ccy})", "Other booking income (fees, round-off, rebooking)", "Supplier cost",
+          "Other booking costs (discount, commission shared, platform fee)", "Margin", "Margin % of sales", "Exchange difference (not in margin)",
+          "BID", "GRN", "Billing currency", "Check-in", "Invoiced (before credit notes)", "Credit notes (value)",
+          "Supplier bookings (before debit notes)", "Debit notes and claims (value)", "Commission passed on (Booking.com, in other costs)",
+          "Source vouchers"]
+    BW = [24, 36, 32, 13, 13, 10, 11, 9, 9, 9, 18, 18, 18, 18, 18, 11, 18, 11, 20, 10, 12, 18, 18, 18, 18, 18, 60]
+    NC = len(BH)
+    # constant_memory: each row is written to disk as soon as the next one starts (rows go in order on every sheet), so the
+    # 170,000-row sheet is never held in memory and the file is not assembled in a second pass.
+    wb = xlsxwriter.Workbook(str(path), {"strings_to_numbers": False, "strings_to_formulas": False, "strings_to_urls": False,
+                                         "constant_memory": True})
+    nf = numfmt(ccy)
+    F = {k: wb.add_format(v) for k, v in {
+        "hdr": {"bold": True, "font_color": "#FFFFFF", "bg_color": "#1F3864", "text_wrap": True, "valign": "vcenter"},
+        "b": {"bold": True}, "t1": {"bold": True, "font_size": 13}, "note": {"italic": True, "font_color": "#595959"},
+        "link": {"font_color": "#0563C1", "underline": 1}, "money": {"num_format": nf}, "date": {"num_format": DATEF},
+        "pct": {"num_format": PCT}, "cnt": {"num_format": CNT}, "wrap": {"text_wrap": True, "valign": "top"},
+        "sm": {"bold": True, "num_format": nf, "bg_color": "#D9E1F2"}, "sc": {"bold": True, "num_format": CNT, "bg_color": "#D9E1F2"},
+        "sp": {"bold": True, "num_format": PCT, "bg_color": "#D9E1F2"}, "st": {"bold": True, "bg_color": "#D9E1F2"},
+        "bm": {"bold": True, "num_format": nf}}.items()}
 
-        def top_block(r, title, sheet_, r0, n, first):
-            put(s, r, 1, title, font=B)
-            link(s, r, 3, sheet_, f"Open {sheet_} (full list)")
+    cache: dict = {}
+
+    def txt(ws, r, c, v, f=None):
+        if isinstance(v, str):
+            v = cache.get(v) or cache.setdefault(v, clean(v))
+        else:
+            v = clean(v)
+        if v is None:
+            return
+        if isinstance(v, str):
+            ws.write_string(r, c, v, f) if f else ws.write_string(r, c, v)
+        else:
+            ws.write(r, c, v, f) if f else ws.write(r, c, v)
+
+    def url(ws, r, c, sheet, label):
+        ws.write_url(r, c, f"internal:{q(sheet)}!A1", F["link"], label)
+
+    hb = wb.add_worksheet("How to read this")
+    s = wb.add_worksheet("Summary")
+    inject = []
+    money_cols = (10, 11, 12, 13, 14, 16, 21, 22, 23, 24, 25)   # 0-based: K L M N O Q V W X Y Z
+
+    def booking_sheet(title, df, heading, note=None):
+        w = wb.add_worksheet(title)
+        n = len(df)
+        a, b = 7, 7 + max(n, 1) - 1                      # Excel rows of the first and last booking
+        url(w, 0, 0, "Summary", "<< Back to Summary")
+        w.write_string(0, 2, heading, F["t1"])
+        if note:
+            w.write_string(1, 2, note, F["note"])
+        # streaming mode: a row is final once the next row is started, so each total row is written whole, in order
+        for rr, lab, fc, fs in ((2, "Total - all rows", "COUNTA({})", "SUM({})"),
+                                (3, "Total - rows showing (changes when you filter)", "SUBTOTAL(103,{})", "SUBTOTAL(109,{})")):
+            w.write_string(rr, 0, lab, F["b"])
+            w.write_formula(rr, 1, "=" + fc.format(f"A{a}:A{b}") + '&" bookings"', F["st"], f"{n} bookings")
+            for j in money_cols:
+                col = df.iloc[:, j] if n else pd.Series(dtype=float)
+                w.write_formula(rr, j, "=" + fs.format(f"{L(j + 1)}{a}:{L(j + 1)}{b}"), F["sm"], float(pd.to_numeric(col).sum()) if n else 0)
+            tot_k = float(df.revenue.sum()) if n else 0
+            w.write_formula(rr, 15, f"=IF(K{rr + 1}=0,0,O{rr + 1}/K{rr + 1})", F["sp"], (float(df.margin.sum()) / tot_k) if tot_k else 0)
+        w.write_row(5, 0, BH, F["hdr"])
+        inject.append((w, a, df))                        # the booking rows themselves: see _booking_rows_xml
+        for j, wd in enumerate(BW):
+            w.set_column(j, j, wd)
+        w.freeze_panes(6, 1)
+        w.autofilter(5, 0, max(b - 1, 6), NC - 1)
+        return a, b
+
+    a, b = booking_sheet("Bookings", det, f"{name} - every booking with entries in {period} ({ccy}), lowest margin first")
+    loss = det[det.is_loss.astype(bool)]
+    booking_sheet("Loss-making bookings", loss, f"{name} - bookings that made a loss in {period} ({ccy}), biggest loss first",
+                  "Listed when the booking has a sale and a supplier cost and its margin is a loss of more than 0.50 (same rule as finding BP1).")
+    BK = lambda col: f"Bookings!${col}${a}:${col}${b}"  # noqa: E731
+
+    def party_sheet(title, col, label, heading, sort_col, asc):
+        w = wb.add_worksheet(title)
+        d2 = det.assign(k=det[label].str.upper(), lossv=det.margin.where(det.is_loss.astype(bool), 0.0), lossn=det.is_loss.astype(int))
+        g = d2.groupby("k", sort=False).agg(nm=(label, "first"), n=("booking_key", "size"), sv=("revenue", "sum"), sc=("supplier_cost", "sum"),
+                                            mg=("margin", "sum"), ln=("lossn", "sum"), lv=("lossv", "sum"), so=(sort_col, "sum"))
+        g = g.sort_values("so", ascending=asc)
+        n = len(g)
+        r0, r1 = 7, 7 + max(n, 1) - 1
+        url(w, 0, 0, "Summary", "<< Back to Summary")
+        w.write_string(0, 2, heading, F["t1"])
+        w.write_string(1, 2, "Every figure is a formula over the Bookings sheet. Where one booking names more than one party, the names are joined with ';'.", F["note"])
+        tots = {2: g.n.sum(), 3: g.sv.sum(), 4: g.sc.sum(), 5: g.mg.sum(), 7: g.ln.sum(), 8: g.lv.sum()}
+        for rr, lab, fn in ((2, "Total - all rows", "SUM({})"), (3, "Total - rows showing (changes when you filter)", "SUBTOTAL(109,{})")):
+            w.write_string(rr, 0, lab, F["b"])
+            for j in (2, 3, 4, 5, 7, 8):
+                w.write_formula(rr, j - 1, "=" + fn.format(f"{L(j)}{r0}:{L(j)}{r1}"), F["sc"] if j in (2, 7) else F["sm"], float(tots[j]))
+            w.write_formula(rr, 5, f"=IF(C{rr + 1}=0,0,E{rr + 1}/C{rr + 1})", F["sp"], float(tots[5] / tots[3]) if tots[3] else 0)
+        w.write_row(5, 0, [label.capitalize(), "Bookings", f"Sales value ({ccy})", "Supplier cost", "Margin", "Margin % of sales",
+                           "Loss-making bookings", "Value of those losses"], F["hdr"])
+        for i, x in enumerate(g.itertuples(index=False), r0):
+            r = i - 1
+            nm = clean(x.nm) or ""
+            w.write_string(r, 0, nm)
+            N = BK(col)
+            if re.search(r"[*?~]", nm) or len(nm) > 250:       # SUMIFS treats * ? ~ as wildcards and stops at 255 characters
+                m_ = f"({N}=$A{i})"
+                ls = f'*({BK("O")}<-0.5)*({BK("K")}>0)*({BK("M")}<0)'
+                f = [f"=SUMPRODUCT(--{m_})", f"=SUMPRODUCT({m_}*{BK('K')})", f"=SUMPRODUCT({m_}*{BK('M')})", f"=SUMPRODUCT({m_}*{BK('O')})",
+                     None, f"=SUMPRODUCT({m_}{ls})", f"=SUMPRODUCT({m_}{ls}*{BK('O')})"]
+            else:
+                c = f'"="&$A{i}'
+                f = [f"=COUNTIFS({N},{c})", f"=SUMIFS({BK('K')},{N},{c})", f"=SUMIFS({BK('M')},{N},{c})", f"=SUMIFS({BK('O')},{N},{c})", None,
+                     f'=COUNTIFS({N},{c},{BK("O")},"<-0.5",{BK("K")},">0",{BK("M")},"<0")',
+                     f'=SUMIFS({BK("O")},{N},{c},{BK("O")},"<-0.5",{BK("K")},">0",{BK("M")},"<0")']
+            f[4] = f"=IF(C{i}=0,0,E{i}/C{i})"
+            vals = [int(x.n), float(x.sv), float(x.sc), float(x.mg), (float(x.mg) / float(x.sv)) if x.sv else 0, int(x.ln), float(x.lv)]
+            for j, (ff, vv) in enumerate(zip(f, vals), 1):
+                w.write_formula(r, j, ff, F["cnt"] if j in (1, 6) else (F["pct"] if j == 5 else F["money"]), vv)
+        for j, wd in enumerate([48, 11, 20, 20, 20, 12, 13, 20]):
+            w.set_column(j, j, wd)
+        w.freeze_panes(6, 1)
+        w.autofilter(5, 0, max(r1 - 1, 6), 7)
+        return r0, n, g
+
+    c0, cn, gc = party_sheet("By customer", "B", "customer", f"{name} - profit by customer - {period} ({ccy}), largest sales first", "revenue", False)
+    s0, sn, gs = party_sheet("By supplier", "C", "supplier", f"{name} - profit by supplier - {period} ({ccy}), largest cost first", "supplier_cost", True)
+    CLS = {"REVENUE": "Sales", "OTHER_DIRECT_INCOME": "Other booking income", "SUPPLIER_COST": "Supplier cost", "DIRECT_COST": "Commission shared / platform cost"}
+
+    wn = wb.add_worksheet("Not linked to booking")
+    n0, n1 = 7, 7 + max(len(nl), 1) - 1
+    url(wn, 0, 0, "Summary", "<< Back to Summary")
+    wn.write_string(0, 2, f"{name} - sales and cost entries with no booking reference - {period} ({ccy})", F["t1"])
+    wn.write_string(1, 2, "These entries carry no BID, GRN or invoice reference in the narration, so they are in no booking. Entry-by-entry list: "
+                          "finding BP3 in the internal audit file. They are disclosed here, not spread over the bookings.", F["note"])
+    nl_n, nl_a = (int(nl.n.sum()), float(nl.amount.sum())) if len(nl) else (0, 0.0)
+    for rr, lab, fn in ((2, "Total - all rows", "SUM({})"), (3, "Total - rows showing (changes when you filter)", "SUBTOTAL(109,{})")):
+        wn.write_string(rr, 0, lab, F["b"])
+        wn.write_formula(rr, 2, "=" + fn.format(f"C{n0}:C{n1}"), F["sc"], nl_n)
+        wn.write_formula(rr, 3, "=" + fn.format(f"D{n0}:D{n1}"), F["sm"], nl_a)
+    wn.write_row(5, 0, ["Ledger", "Type of entry", "Number of entry lines", f"Amount ({ccy})"], F["hdr"])
+    for i, row in enumerate(nl.itertuples(index=False), n0 - 1):
+        txt(wn, i, 0, row.ledger)
+        txt(wn, i, 1, CLS.get(row.cls, row.cls))
+        wn.write_number(i, 2, int(row.n), F["cnt"])
+        wn.write_number(i, 3, float(row.amount), F["money"])
+    for j, wd in enumerate([48, 32, 14, 20]):
+        wn.set_column(j, j, wd)
+    wn.freeze_panes(6, 0)
+    wn.autofilter(5, 0, max(n1 - 1, 6), 3)
+
+    # ---- Summary
+    s.write_string(0, 0, f"{name} - Booking-wise profit - {period} ({ccy}) - Summary", F["t1"])
+    s.write_string(1, 0, "Margin = sales value + other booking income - supplier cost - other booking costs; exchange differences are shown "
+                         "separately and are not part of margin.")
+    url(s, 2, 0, "How to read this", "New to this file? Open 'How to read this'")
+    s.write_row(4, 0, ["Key figures for the period", "Amount", "Where to see the detail"], F["hdr"])
+    R = lambda col: f"Bookings!{col}{a}:{col}{b}"  # noqa: E731
+    sm = lambda c_: float(det[c_].sum()) if len(det) else 0.0  # noqa: E731
+    lv = float(loss.margin.sum()) if len(loss) else 0.0
+    rows = [("Number of bookings", f"=COUNTA({R('A')})", "cnt", "Bookings", len(det)),
+            ("Sales value", f"=SUM({R('K')})", "money", "Bookings", sm("revenue")),
+            ("Other booking income (service fee, round-off, rebooking)", f"=SUM({R('L')})", "money", "Bookings", sm("odi")),
+            ("Supplier cost (shown as a negative number)", f"=SUM({R('M')})", "money", "Bookings", sm("supplier_cost")),
+            ("Other booking costs: discount, commission shared, platform fee (negative)", f"=SUM({R('N')})", "money", "Bookings", sm("direct_cost")),
+            ("Margin on bookings", f"=SUM({R('O')})", "bm", "Bookings", sm("margin")),
+            ("Margin % of sales value", "=IF(B7=0,0,B11/B7)", "pct", None, (sm("margin") / sm("revenue")) if sm("revenue") else 0),
+            ("Number of loss-making bookings", f'=COUNTIFS({R("O")},"<-0.5",{R("K")},">0",{R("M")},"<0")', "cnt", "Loss-making bookings", len(loss)),
+            ("Value of those losses", f'=SUMIFS({R("O")},{R("O")},"<-0.5",{R("K")},">0",{R("M")},"<0")', "money", "Loss-making bookings", lv),
+            ("Cross-check: line above less the Loss-making bookings sheet total (should be zero)", "=ROUND(B14-'Loss-making bookings'!O3,2)", "money", None, 0.0),
+            ("Exchange differences on bookings (not part of margin)", f"=SUM({R('Q')})", "money", "Bookings", sm("fx")),
+            ("Sales and cost entries not linked to any booking", "='Not linked to booking'!D3", "money", "Not linked to booking", nl_a),
+            ("Total trading result in the day book (margin on bookings + entries not linked)", "=B11+B17", "money", None, sm("margin") + nl_a),
+            ("Commission passed on to customers (Booking.com), included in other booking costs", f"=SUM({R('Z')})", "money", "Bookings", sm("comm_shared")),
+            ("Bookings with no BID (identified by GRN or invoice number only)", f'=COUNTIF({R("R")},"(missing)")', "cnt", "Bookings",
+             int((det.bid.isna() | (det.bid == "")).sum()) if len(det) else 0)]
+    for i, (lab, f, fmt, tgt, val) in enumerate(rows, 5):
+        s.write_string(i, 0, lab, F["b"] if lab == "Margin on bookings" else F["wrap"])
+        s.write_formula(i, 1, f, F[fmt], val)
+        if tgt:
+            url(s, i, 2, tgt, f"Open {tgt}")
+    r = 5 + len(rows) + 1
+    s.write_string(r, 0, "Payment status (paid / part paid / unpaid) is not shown: it needs the bill allocations of the payments, which the day "
+                         "book export does not carry. Amounts not linked to a booking are disclosed above, not spread over the bookings.", F["note"])
+    r += 2
+
+    def top_block(r, title, sheet_, r0, n, g):
+        s.write_string(r, 0, title, F["b"])
+        url(s, r, 2, sheet_, f"Open {sheet_} (full list)")
+        r += 1
+        s.write_row(r, 0, ["Customer" if "customer" in title else "Supplier",
+                           "Bookings", "Sales value", "Supplier cost", "Margin", "Margin % of sales", "Loss-making bookings"], F["hdr"])
+        gl = list(g.itertuples(index=False))
+        for k in range(min(15, n)):
             r += 1
-            for j, h in enumerate([first, "Bookings", "Sales value", "Supplier cost", "Margin", "Margin % of sales", "Loss-making bookings"], 1):
-                put(s, r, j, h, font=HF, fill=HDR, align=WRAP)
-            for k in range(min(15, n)):
-                r += 1
-                for j in range(1, 8):
-                    put(s, r, j, f"={q(sheet_)}!{L(j)}{r0 + k}", fmt=CNT if j in (2, 7) else (PCT if j == 6 else (MF if j > 1 else None)))
-            return r + 2
+            x = gl[k]
+            vals = [clean(x.nm) or "", int(x.n), float(x.sv), float(x.sc), float(x.mg), (float(x.mg) / float(x.sv)) if x.sv else 0, int(x.ln)]
+            for j in range(1, 8):
+                s.write_formula(r, j - 1, f"={q(sheet_)}!{L(j)}{r0 + k}",
+                                F["cnt"] if j in (2, 7) else (F["pct"] if j == 6 else (F["money"] if j > 1 else None)), vals[j - 1])
+        return r + 2
 
-        r = top_block(r, "Top 15 customers by sales value", "By customer", c0, cn, "Customer")
-        top_block(r, "Top 15 suppliers by cost", "By supplier", s0, sn, "Supplier")
-        widths(s, [62, 22, 30, 20, 20, 14, 14])
+    r = top_block(r, "Top 15 customers by sales value", "By customer", c0, cn, gc)
+    top_block(r, "Top 15 suppliers by cost", "By supplier", s0, sn, gs)
+    for j, wd in enumerate([62, 22, 30, 20, 20, 14, 14]):
+        s.set_column(j, j, wd)
 
-        lines = [(f"{self.name} - Booking-wise profit - {self.period}", T1), (FIRM, None), ("", None), ("What this file is", B),
-                 (f"The profit (margin) on every hotel booking that had entries in {self.period}. All amounts are in {ccy}.", None),
-                 ("A booking is identified by the reference in the narration: the BID number if there is one, else the GRN number; a line "
-                  "with neither is linked through the customer invoice number it quotes. All entries with the same key are added together.", None),
-                 ("The figures follow the date of the accounting entry, not the date of the stay.", None), ("", None),
-                 ("Sheets", B),
-                 ("Summary: key figures and the top customers and suppliers. Bookings: one line per booking, lowest margin first.", None),
-                 ("Loss-making bookings: only bookings that made a loss. By customer / By supplier: the bookings added up per party.", None),
-                 ("Not linked to booking: sales and cost entries with no booking reference, by ledger.", None), ("", None),
-                 ("Columns", B),
-                 ("Sales value: invoices less credit notes. Supplier cost: supplier bills less debit notes (negative).", None),
-                 ("Other booking income: service fee, round-off, rebooking income. Other booking costs: discount, commission passed on, platform charges.", None),
-                 ("Margin: the four columns added together; a negative margin is a loss. Exchange difference is shown for information only.", None),
-                 ("No total is typed in: every Summary, By customer and By supplier figure is a formula over the Bookings sheet.", None)]
-        for i, (t_, f_) in enumerate(lines, 1):
-            put(hb, i, 1, t_, font=f_, align=Alignment(wrap_text=True))
-        link(hb, len(lines) + 2, 1, "Summary", ">> Go to Summary")
-        hb.column_dimensions["A"].width = 150
-        wb.save(path)
+    lines = [(f"{name} - Booking-wise profit - {period}", "t1"), (FIRM, None), ("", None), ("What this file is", "b"),
+             (f"The profit (margin) on every hotel booking that had entries in {period}. All amounts are in {ccy}.", None),
+             ("A booking is identified by the reference in the narration: the BID number if there is one, else the GRN number; a line "
+              "with neither is linked through the customer invoice number it quotes. All entries with the same key are added together.", None),
+             ("The figures follow the date of the accounting entry, not the date of the stay.", None), ("", None),
+             ("Sheets", "b"),
+             ("Summary: key figures and the top customers and suppliers. Bookings: one line per booking, lowest margin first.", None),
+             ("Loss-making bookings: only bookings that made a loss. By customer / By supplier: the bookings added up per party (drill down "
+              "by filtering the Bookings sheet on the party).", None),
+             ("Not linked to booking: sales and cost entries with no booking reference, by ledger. They are disclosed, not allocated.", None), ("", None),
+             ("Columns", "b"),
+             ("Sales value: invoices less credit notes. Supplier cost: supplier bills less debit notes (negative).", None),
+             ("Other booking income: service fee, round-off, rebooking income. Other booking costs: discount, commission passed on, platform charges.", None),
+             ("Margin: the four columns added together; a negative margin is a loss. Exchange difference is shown for information only.", None),
+             ("BID, GRN, billing currency, check-in date (read from the sale narration) and the source vouchers identify the booking. "
+              "'(missing)' under BID: the booking is known only by its GRN or invoice number.", None),
+             ("Invoiced / Credit notes / Supplier bookings / Debit notes and claims: the gross amounts behind Sales value and Supplier cost. "
+              "Commission passed on (Booking.com) is the part of Other booking costs paid on to the customer.", None),
+             ("Not shown: payment status (needs the bill allocations of payments), gateway and platform charges and ORC by booking "
+              "(need the gateway reports and the commercial agreements). They are booked in total, not booking by booking.", None),
+             ("No total is typed in: every Summary, By customer and By supplier figure is a formula over the Bookings sheet.", None)]
+    for i, (t_, f_) in enumerate(lines):
+        if t_:
+            hb.write_string(i, 0, t_, F[f_] if f_ else F["wrap"])
+    url(hb, len(lines) + 1, 0, "Summary", ">> Go to Summary")
+    hb.set_column(0, 0, 150, F["wrap"])
+    st = {k: F[k]._get_xf_index() for k in ("money", "date", "pct")}      # style numbers the injected cells refer to
+    sheets = {w.name: i for i, w in enumerate(wb.worksheets(), 1)}
+    wb.close()
+    _inject_rows(path, {f"xl/worksheets/sheet{sheets[w.name]}.xml": _booking_rows_xml(df, a, st) for w, a, df in inject})
+
+
+# ----------------------------------------------------------------------------- fast booking rows
+# The Bookings sheet of a seven-month DMCC file has about 170,000 rows x 27 columns. Any Python Excel writer spends some 10 microseconds
+# per cell (about a minute here), so the rows are turned into worksheet XML a column at a time with pandas (a few seconds) and put
+# into the sheet that xlsxwriter wrote with the headings, totals, filters and formats. Text is written inline (constant_memory mode
+# writes no shared-string table), with the characters XML does not allow removed and & < > escaped.
+BK_COLS = [("booking_key", "s"), ("customer", "s"), ("supplier", "s"), ("first_date", "d"), ("last_date", "d"), ("n_sale", "n"),
+           ("n_purchase", "n"), ("n_cn", "n"), ("n_dn", "n"), ("n_other", "n"), ("revenue", "m"), ("odi", "m"), ("supplier_cost", "m"),
+           ("direct_cost", "m"), ("margin", "m"), ("_pct", "p"), ("fx", "m"), ("_bid", "s"), ("grn", "s"), ("bill_ccy", "s"),
+           ("checkin", "d"), ("gross_sales", "m"), ("cn_value", "m"), ("gross_cost", "m"), ("dn_value", "m"), ("comm_shared", "m"),
+           ("vnos", "s")]
+
+
+def _booking_rows_xml(df: pd.DataFrame, first_row: int, st: dict) -> bytes:
+    """Worksheet rows for the booking table. A cell carries no reference: cells are read left to right, an empty one is <c/>."""
+    if df.empty:
+        return b""
+    df = df.assign(_pct=(df.margin / df.revenue).where(df.revenue > 0),
+                   _bid=df.bid.where(df.bid.notna() & (df.bid.astype(str) != ""), "(missing)"))
+    n = len(df)
+    cols = [[f'<row r="{k}">' for k in range(first_row, first_row + n)]]
+
+    def esc(t):
+        t = ILLEGAL_CHARACTERS_RE.sub("", str(t))[:32000]
+        return t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    for col, kind in BK_COLS:
+        v = df[col]
+        if kind == "s":       # names repeat across thousands of bookings: escape each distinct value once
+            codes, uniq = pd.factorize(v, use_na_sentinel=True)
+            cell = ['<c t="inlineStr"><is><t xml:space="preserve">' + esc(u) + "</t></is></c>" for u in uniq] + ["<c/>"]
+            cols.append([cell[k] for k in codes.tolist()])
+        elif kind == "d":
+            serial = (pd.to_datetime(v, errors="coerce") - pd.Timestamp("1899-12-30")).dt.days.to_numpy(dtype=float).tolist()
+            cols.append([f'<c s="{st["date"]}"><v>{int(x)}</v></c>' if x == x else "<c/>" for x in serial])
+        elif kind == "n":
+            cols.append([f"<c><v>{int(x)}</v></c>" for x in pd.to_numeric(v).tolist()])
+        else:
+            x = pd.to_numeric(v, errors="coerce").astype(float)
+            sx = st["pct" if kind == "p" else "money"]
+            x = (x if kind == "p" else x.round(2)).tolist()
+            cols.append([f'<c s="{sx}"><v>{y!r}</v></c>' if y == y else "<c/>" for y in x])
+    cols.append(["</row>"] * n)
+    return "".join(map("".join, zip(*cols))).encode("utf-8")
+
+
+def _inject_rows(path: Path, parts: dict):
+    """Put pre-built rows at the end of the sheetData of the named worksheets of an .xlsx file and widen its dimension."""
+    import zipfile
+    tmp = path.with_suffix(".tmp.xlsx")
+    with zipfile.ZipFile(path) as zin, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            rows = parts.get(item.filename)
+            if rows:
+                last = re.findall(rb'<row r="(\d+)"', rows[rows.rfind(b'<row r="'):][:40])
+                if last:
+                    data = re.sub(rb'<dimension ref="([A-Z]+)1:([A-Z]+)\d+"/>', lambda m: b'<dimension ref="A1:' + m.group(2) + last[-1] + b'"/>', data, count=1)
+                data = data.replace(b"<sheetData/>", b"<sheetData></sheetData>")
+                k = data.rfind(b"</sheetData>")
+                data = data[:k] + rows + data[k:]
+            zout.writestr(item, data)
+    tmp.replace(path)
 
 
 def run_cli(args, out_root=None):
-    """python ia_report.py <folder or files> [--from 05-Sep-2026] [--to 30-Sep-2026] [--month Sep-2026]"""
+    """python ia_report.py <folder or files> [--from 05-Sep-2026] [--to 30-Sep-2026] [--month Sep-2026] [--prev last_report.xlsx]"""
     paths, opt, it = [], {}, iter(args)
     for a in it:
-        if a in ("--from", "--to", "--month"):
+        if a in ("--from", "--to", "--month", "--prev"):
             opt[a[2:]] = next(it, "")
         else:
             paths.append(a)
@@ -1341,7 +1763,7 @@ def run_cli(args, out_root=None):
         d0 = max(m, fd[0]) if fd else m
         d1 = min(date.fromordinal(nxt.toordinal() - 1), fd[1]) if fd else date.fromordinal(nxt.toordinal() - 1)
     res = IARunner(paths, APP / "subsidiaries.yaml", lambda f, m: print(f"{f:6.1%} {m}", flush=True), out_root=out_root,
-                   date_from=d0, date_to=d1).run()
+                   date_from=d0, date_to=d1, prev_report=opt.get("prev") or None).run()
     print(f"\nRESULT {res.status}  {res.company}  {res.summary}  ({res.seconds:.0f}s)")
     for c in res.checks:
         print(f"[{c.status}] {c.title}\n    " + c.detail.replace("\n", "\n    "))

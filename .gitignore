@@ -12,3 +12,4 @@ Internal Audit*/
 *.parquet
 *.xlsx
 *.csv.gz
+*.zip

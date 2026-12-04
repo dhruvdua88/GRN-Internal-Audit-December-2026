@@ -368,6 +368,16 @@ class IAPanel(ttk.Frame):
                   foreground="#7F7F7F").pack(side="left")
         self.dates = None
         self.months = {}
+        pv = ttk.Frame(sp)
+        pv.pack(fill="x", pady=(8, 0))
+        ttk.Label(pv, text="Last report (optional):").pack(side="left")
+        self.prev_path = None
+        self.prev_lbl = ttk.Label(pv, text="none - the response columns start empty", foreground="#595959")
+        self.prev_lbl.pack(side="left", padx=(4, 12))
+        ttk.Button(pv, text="Choose…", command=self.pick_prev).pack(side="left")
+        ttk.Button(pv, text="Clear", command=lambda: self.set_prev(None)).pack(side="left", padx=6)
+        ttk.Label(pv, text="Management responses are copied to the same items; open items not seen again are carried forward.",
+                  foreground="#7F7F7F").pack(side="left", padx=(6, 0))
 
         s2 = ttk.LabelFrame(self, text="  3.  Run  ", padding=10)
         s2.pack(fill="x", padx=8, pady=8)
@@ -509,6 +519,17 @@ class IAPanel(ttk.Frame):
         self.from_var.set(fmt_d(a))
         self.to_var.set(fmt_d(b))
 
+    def pick_prev(self):
+        f = filedialog.askopenfilename(title="Choose the last Internal Audit report (IA Report ... .xlsx)",
+                                       filetypes=[("Excel", "*.xlsx"), ("All files", "*.*")])
+        if f:
+            self.set_prev(f)
+
+    def set_prev(self, f):
+        self.prev_path = Path(f) if f else None
+        self.prev_lbl.config(text=self.prev_path.name if f else "none - the response columns start empty",
+                             foreground="#1F3864" if f else "#595959")
+
     def chosen_dates(self):
         """(from, to) to pass to the runner; (None, None) for the whole file. Raises ValueError with a readable message."""
         a, b = parse_date(self.from_var.get()), parse_date(self.to_var.get())
@@ -539,10 +560,12 @@ class IAPanel(ttk.Frame):
         self.detail.delete("1.0", "end")
         self.banner.config(text="Working… running the audit checks.", bg="#1F3864")
         paths = [f.path for f in self.files.values() if f.role]
+        prev = self.prev_path
 
         def work():
             try:
-                res = IARunner(paths, CONFIG, lambda f, m: self.q.put(("p", f, m)), date_from=d0, date_to=d1).run()
+                res = IARunner(paths, CONFIG, lambda f, m: self.q.put(("p", f, m)), date_from=d0, date_to=d1,
+                               prev_report=prev).run()
                 self.q.put(("done", res))
             except Exception:
                 self.q.put(("crash", traceback.format_exc()))
