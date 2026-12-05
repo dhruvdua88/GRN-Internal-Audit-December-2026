@@ -89,6 +89,9 @@ class Tally:
         txt = re.sub(r'&#([0-8]|1[1-2]|1[4-9]|2[0-9]|3[01]);', '', txt)
         txt = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', txt)
         time.sleep(self.pause)
+        # user-defined fields come as <UDF:NAME ...>: drop the prefix so the XML reader accepts them
+        txt = re.sub(r'(</?)[A-Za-z_][\w.]*:(?=[A-Za-z_])', r'\1', txt)
+        txt = re.sub(r'\s[A-Za-z_][\w.]*:([A-Za-z_][\w.]*=)', r' \1', txt)
         root = ET.fromstring(txt)
         err = root.find('.//LINEERROR')
         if err is not None:
