@@ -317,6 +317,143 @@
     Set as : "v14"
 
 ;; =====================================================================
+;; DAY BOOK + BOOKING DETAILS (added Dec 2026) - a SECOND export; the day book above is
+;; unchanged, so the TB Builder app reads it as before (it expects exactly 14 columns).
+;; Columns 1-14 : as the day book above
+;; Columns 15-21: Booking ID, Lead Pax, PAN, Started By, UDF Text 27519,
+;;                UDF Date 27550, UDF Date 27574   (voucher level, repeated on every line)
+;; The booking UDFs are declared in DDCO_GRN_UDF_v1.tdl - load that file first,
+;; otherwise columns 15-21 are blank.
+;; Last row: as the day book, Layout "v14 booking"
+;; =====================================================================
+[#Menu: Gateway of Tally]
+    Add : Item : Before : @@locQuit : DDCO Day Book CSV + Booking details : Call : DDCOExportDayBookUCSV
+
+[Function: DDCOExportDayBookUCSV]
+    Variable : SVExportFormat : String
+    00 : SET    : SVExportFormat : $$SysName:ASCII
+    10 : EXPORT : DDCODayBookUCSV
+
+[Collection: DDCOAllVchU]
+    Use   : DDCOAllVch
+    Fetch : DDUBookingID, DDULeadPax, DDUPAN, DDUStartedBy, DDUText27519, DDUDate27550, DDUDate27574
+
+[Collection: DDCOVchLinesU]
+    Use               : DDCOVchLines
+    Source Collection : DDCOAllVchU
+    Compute : UBid    : $..DDUBookingID
+    Compute : UPax    : $..DDULeadPax
+    Compute : UPAN    : $..DDUPAN
+    Compute : UBy     : $..DDUStartedBy
+    Compute : UT19    : $..DDUText27519
+    Compute : UD50    : $..DDUDate27550
+    Compute : UD74    : $..DDUDate27574
+
+[Report: DDCODayBookUCSV]
+    Form  : DDCODayBookUCSV
+    Title : "DDCO Day Book CSV + Booking details"
+
+[Form: DDCODayBookUCSV]
+    Part   : DDCOUHdrPart, DDCODayBookUCSV
+    Height : 100% Page
+    Width  : 100% Page
+
+[Part: DDCOUHdrPart]
+    Line : DDCODayBookUHdr
+
+[Part: DDCODayBookUCSV]
+    Line   : DDCODayBookURow, DDCODayBookUTrailer
+    Repeat : DDCODayBookURow : DDCOVchLinesU
+    Scroll : Vertical
+    Total  : DDCODebitFld, DDCOCreditFld
+
+[Line: DDCODayBookUHdr]
+    Fields : DDCOH1, DDCOH2, DDCOH3, DDCOH4, DDCOH5, DDCOH6, DDCOH7
+    Fields : DDCOH8, DDCOH9, DDCOH10, DDCOH11, DDCOH12, DDCOH13, DDCOH14
+    Fields : DDCOUH1, DDCOUH2, DDCOUH3, DDCOUH4, DDCOUH5, DDCOUH6, DDCOUH7
+
+[Field: DDCOUH1]
+    Use    : DDCOHdrBase
+    Set as : "Booking ID"
+
+[Field: DDCOUH2]
+    Use    : DDCOHdrBase
+    Set as : "Lead Pax"
+
+[Field: DDCOUH3]
+    Use    : DDCOHdrBase
+    Set as : "PAN"
+
+[Field: DDCOUH4]
+    Use    : DDCOHdrBase
+    Set as : "Started By"
+
+[Field: DDCOUH5]
+    Use    : DDCOHdrBase
+    Set as : "UDF Text 27519"
+
+[Field: DDCOUH6]
+    Use    : DDCOHdrBase
+    Set as : "UDF Date 27550"
+
+[Field: DDCOUH7]
+    Use    : DDCOHdrBase
+    Set as : "UDF Date 27574"
+
+[Line: DDCODayBookURow]
+    Fields : DDCODateFld, DDCOTypeFld, DDCONoFld, DDCORefFld, DDCOPartyFld, DDCONarrFld, DDCOGUIDFld
+    Fields : DDCOLedgerFld, DDCODrCrFld, DDCODebitFld, DDCOCreditFld, DDCOAmtBaseFld, DDCOForexFld, DDCOLineNoFld
+    Fields : DDCOUBid, DDCOUPax, DDCOUPAN, DDCOUBy, DDCOUT19, DDCOUD50, DDCOUD74
+
+[Field: DDCOUBid]
+    Use    : DDCOStrBase
+    Set as : $UBid
+
+[Field: DDCOUPax]
+    Use    : DDCOStrBase
+    Width  : 60
+    Set as : $UPax
+
+[Field: DDCOUPAN]
+    Use    : DDCOStrBase
+    Width  : 15
+    Set as : $UPAN
+
+[Field: DDCOUBy]
+    Use    : DDCOStrBase
+    Set as : $UBy
+
+[Field: DDCOUT19]
+    Use    : DDCOStrBase
+    Set as : $UT19
+
+[Field: DDCOUD50]
+    Use    : DDCOStrBase
+    Set as : $$String:$UD50:UniversalDate
+
+[Field: DDCOUD74]
+    Use    : DDCOStrBase
+    Set as : $$String:$UD74:UniversalDate
+
+[Line: DDCODayBookUTrailer]
+    Fields : DDCOT1, DDCOT2, DDCOUT2N, DDCOT3, DDCOUT3N, DDCOT4L, DDCOT4, DDCOT5L, DDCOT5
+    Fields : DDCOPFromL, DDCOPFrom, DDCOPToL, DDCOPTo, DDCOCoL, DDCOCo, DDCOVerL, DDCOUVer
+
+[Field: DDCOUT2N]
+    Type   : Number
+    Width  : 12
+    Set as : $$NumItems:DDCOAllVchU
+
+[Field: DDCOUT3N]
+    Type   : Number
+    Width  : 12
+    Set as : $$NumItems:DDCOVchLinesU
+
+[Field: DDCOUVer]
+    Use    : DDCOStrBase
+    Set as : "v14 booking"
+
+;; =====================================================================
 ;; LEDGER MASTERS - one row per ledger, balances for the Alt+F2 period
 ;; Columns : 1 Ledger Name, 2 Parent Group, 3 Primary Group, 4 Currency,
 ;;           5 Bill-wise, 6 Opening at From, 7 Closing at To,

@@ -1,5 +1,7 @@
 ;; =====================================================================
-;; DDCO Bills Outstanding CSV                                (bills v4)
+;; DDCO Bills Outstanding CSV                                (bills v5)
+;; v5: Bill history has 7 more columns (14-20): booking details from the GRN booking UDFs
+;;     (declared in DDCO_GRN_UDF_v1.tdl - load that file first, else they are blank).
 ;; v4: single-ledger Bill history gave "Error in TDL, Line DDCBHistTrailerL" - fixed.
 ;; v3: Open bills and Opening bills fixed - they gave 0 rows (Tally lists bills only
 ;;     per ledger). Opening bills now come from the ledger masters.
@@ -37,7 +39,9 @@
 ;;            5 Narration, 6 Voucher GUID, 7 Ledger, 8 Bill Type (New Ref /
 ;;            Agst Ref / Advance / On Account), 9 Bill Ref, 10 Bill Amount (base,
 ;;            -ve = Dr), 11 Bill Forex Text, 12 Due / Credit Period,
-;;            13 Ledger Line Amount (base, -ve = Dr)
+;;            13 Ledger Line Amount (base, -ve = Dr),
+;;            14 Booking ID, 15 Lead Pax, 16 PAN, 17 Started By, 18 UDF Text 27519,
+;;            19 UDF Date 27550, 20 UDF Date 27574 (voucher level; v5)
 ;;   For the full life of a bill set From = the first day of the books.
 ;;   Opening bills of a ledger (entered in the ledger master) have no voucher,
 ;;   so they appear in File 1 only.
@@ -45,7 +49,7 @@
 ;;   Col 13 repeats on every bill row of the same ledger line (sum col 10, not 13).
 ;;
 ;; Last row of both files: CONTROL, Rows, n, Total, x, Scope, name, From, date,
-;;   To, date, Company, name, Layout, bills v4
+;;   To, date, Company, name, Layout, bills v5
 ;;
 ;; FILE 3 - OPENING BILLS : every bill of the ledger(s) that has an opening amount
 ;;   (raised before the books start), whether still pending or settled since.
@@ -220,7 +224,7 @@
 
 [Field: DDCBVer]
     Use    : DDCBStrBase
-    Set as : "bills v4"
+    Set as : "bills v5"
 
 ;; =====================================================================
 ;; FILE 1 - OPEN BILLS
@@ -385,6 +389,7 @@
     Fetch      : AllLedgerEntries.LedgerName, AllLedgerEntries.Amount
     Fetch      : AllLedgerEntries.BillAllocations.Name, AllLedgerEntries.BillAllocations.BillType
     Fetch      : AllLedgerEntries.BillAllocations.Amount, AllLedgerEntries.BillAllocations.BillCreditPeriod
+    Fetch      : DDUBookingID, DDULeadPax, DDUPAN, DDUStartedBy, DDUText27519, DDUDate27550, DDUDate27574
     Filter     : DDCBIncludeVch
 
 [Collection: DDCBVchLed]
@@ -409,6 +414,13 @@
     Compute : BRef    : $Name
     Compute : BAmt    : $Amount
     Compute : BDue    : $BillCreditPeriod
+    Compute : UBid    : $...DDUBookingID
+    Compute : UPax    : $...DDULeadPax
+    Compute : UPAN    : $...DDUPAN
+    Compute : UBy     : $...DDUStartedBy
+    Compute : UT19    : $...DDUText27519
+    Compute : UD50    : $...DDUDate27550
+    Compute : UD74    : $...DDUDate27574
     Filter  : DDCBLedInScope
 
 [Collection: DDCBHistLed]
@@ -451,6 +463,7 @@
 [Line: DDCBHistHdr]
     Fields : DDCBHH1, DDCBHH2, DDCBHH3, DDCBHH4, DDCBHH5, DDCBHH6, DDCBHH7
     Fields : DDCBHH8, DDCBHH9, DDCBHH10, DDCBHH11, DDCBHH12, DDCBHH13
+    Fields : DDCBHU1, DDCBHU2, DDCBHU3, DDCBHU4, DDCBHU5, DDCBHU6, DDCBHU7
 
 [Field: DDCBHH1]
     Use    : DDCBHdrBase
@@ -507,6 +520,7 @@
 [Line: DDCBHistRow]
     Fields : DDCBHDate, DDCBHType, DDCBHNo, DDCBHRef, DDCBHNarr, DDCBHGUID, DDCBHLed
     Fields : DDCBHBType, DDCBHBRef, DDCBHBAmt, DDCBHBFx, DDCBHBDue, DDCBHLAmt
+    Fields : DDCBHUBid, DDCBHUPax, DDCBHUPAN, DDCBHUBy, DDCBHUT19, DDCBHUD50, DDCBHUD74
 
 [Field: DDCBHDate]
     Use    : DDCBStrBase
@@ -563,6 +577,66 @@
 [Field: DDCBHLAmt]
     Use    : DDCBAmtBase
     Set as : $LAmt
+
+
+;; v5: booking details (voucher level, from DDCO_GRN_UDF_v1.tdl)
+[Field: DDCBHU1]
+    Use    : DDCBHdrBase
+    Set as : "Booking ID"
+
+[Field: DDCBHU2]
+    Use    : DDCBHdrBase
+    Set as : "Lead Pax"
+
+[Field: DDCBHU3]
+    Use    : DDCBHdrBase
+    Set as : "PAN"
+
+[Field: DDCBHU4]
+    Use    : DDCBHdrBase
+    Set as : "Started By"
+
+[Field: DDCBHU5]
+    Use    : DDCBHdrBase
+    Set as : "UDF Text 27519"
+
+[Field: DDCBHU6]
+    Use    : DDCBHdrBase
+    Set as : "UDF Date 27550"
+
+[Field: DDCBHU7]
+    Use    : DDCBHdrBase
+    Set as : "UDF Date 27574"
+
+[Field: DDCBHUBid]
+    Use    : DDCBStrBase
+    Set as : $UBid
+
+[Field: DDCBHUPax]
+    Use    : DDCBStrBase
+    Width  : 60
+    Set as : $UPax
+
+[Field: DDCBHUPAN]
+    Use    : DDCBStrBase
+    Width  : 15
+    Set as : $UPAN
+
+[Field: DDCBHUBy]
+    Use    : DDCBStrBase
+    Set as : $UBy
+
+[Field: DDCBHUT19]
+    Use    : DDCBStrBase
+    Set as : $UT19
+
+[Field: DDCBHUD50]
+    Use    : DDCBStrBase
+    Set as : $$String:$UD50:UniversalDate
+
+[Field: DDCBHUD74]
+    Use    : DDCBStrBase
+    Set as : $$String:$UD74:UniversalDate
 
 [Line: DDCBHistTrailer]
     Fields : DDCBCtl, DDCBRowsL, DDCBHRows, DDCBTotL, DDCBHTot, DDCBScopeL, DDCBScopeV
