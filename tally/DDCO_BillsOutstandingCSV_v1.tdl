@@ -1,5 +1,7 @@
 ;; =====================================================================
-;; DDCO Bills Outstanding CSV                                (bills v1)
+;; DDCO Bills Outstanding CSV                                (bills v2)
+;; v2: new choice "Opening bills" - every bill brought in as an opening bill,
+;;     settled ones included, so old bills show their date and amount.
 ;; TallyPrime (written for Release 7.1, same technique as DDCO Day Book CSV v14)
 ;; Separate from v14: all names start DDCB, so both TDLs can be loaded together.
 ;;
@@ -7,7 +9,7 @@
 ;; Run   : Gateway of Tally > Alt+F2 set period > "DDCO Bills Outstanding CSV"
 ;;         1. Ledger or group : a group (Sundry Debtors, Sundry Creditors, or any
 ;;                              sub-group) or ONE party ledger. Default Sundry Debtors.
-;;         2. File            : Open bills  or  Bill history
+;;         2. File            : Open bills  /  Bill history  /  Opening bills
 ;;         Accept (Ctrl+A) > Export screen: format ASCII (Comma Delimited), *.csv
 ;;         Run it once per file you want, e.g. Debtors open, Debtors history,
 ;;         Creditors open, Creditors history.
@@ -40,7 +42,13 @@
 ;;   Col 13 repeats on every bill row of the same ledger line (sum col 10, not 13).
 ;;
 ;; Last row of both files: CONTROL, Rows, n, Total, x, Scope, name, From, date,
-;;   To, date, Company, name, Layout, bills v1
+;;   To, date, Company, name, Layout, bills v2
+;;
+;; FILE 3 - OPENING BILLS : every bill of the ledger(s) that has an opening amount
+;;   (raised before the books start), whether still pending or settled since.
+;;   Same 10 columns as File 1; Pending is 0 for a bill settled in full.
+;;   CONTROL Total = sum of the Bill Opening amounts.
+;;   Test it on ONE ledger first: Tally reads every bill of the ledger(s).
 ;; Known limits: as in v14, ASCII export does not escape quotes or line breaks in
 ;;   narrations; anchor on the Voucher GUID when reading.
 ;; =====================================================================
@@ -72,12 +80,16 @@
     50 : SET    : SVExportFormat : $$SysName:ASCII
     60 : IF     : ##DDCBWhich = "Open bills"
     70 :   EXPORT : DDCBOpenCSV
+    72 : ELSE
+    74 : IF     : ##DDCBWhich = "Opening bills"
+    76 :   EXPORT : DDCBOpBillsCSV
     80 : ELSE
     90 :   IF     : DDCBScopeIsLedger
     100:     EXPORT : DDCBHistLedCSV
     110:   ELSE
     120:     EXPORT : DDCBHistGrpCSV
     130:   END IF
+    135: END IF
     140: END IF
 
 [Report: DDCBAsk]
@@ -121,7 +133,7 @@
 
 [Collection: DDCBWhichList]
     Title     : "File"
-    List Name : "Open bills", "Bill history"
+    List Name : "Open bills", "Bill history", "Opening bills"
 
 [System: Formula]
     DDCBScopeIsLedger : NOT $$IsEmpty:($Name:Ledger:##DDCBScope)
@@ -202,7 +214,7 @@
 
 [Field: DDCBVer]
     Use    : DDCBStrBase
-    Set as : "bills v1"
+    Set as : "bills v2"
 
 ;; =====================================================================
 ;; FILE 1 - OPEN BILLS
@@ -561,3 +573,49 @@
     Use    : DDCBAmtBase
     Width  : 24
     Set as : $$Total:DDCBHBAmt
+
+;; =====================================================================
+;; FILE 3 - OPENING BILLS (v2)
+;; =====================================================================
+[Collection: DDCBOpBills]
+    Type    : Bills
+    Fetch   : Name, Parent, BillDate, OpeningBalance, ClosingBalance, BillCreditPeriod
+    Compute : DDCBLed  : $Parent
+    Compute : BRef     : $Name
+    Compute : BDate    : $BillDate
+    Compute : BDue     : $BillCreditPeriod
+    Compute : BOpen    : $OpeningBalance
+    Compute : BPend    : $ClosingBalance
+    Filter  : DDCBLedInScope, DDCBBillHasOpening
+
+[System: Formula]
+    DDCBBillHasOpening : NOT $$IsEmpty:$BOpen
+
+[Report: DDCBOpBillsCSV]
+    Form  : DDCBOpBillsCSV
+    Title : "DDCO Opening Bills CSV"
+
+[Form: DDCBOpBillsCSV]
+    Part   : DDCBOpenHdrPart, DDCBOpBillsCSV
+    Height : 100% Page
+    Width  : 100% Page
+
+[Part: DDCBOpBillsCSV]
+    Line   : DDCBOpenRow, DDCBOpBillsTrailer
+    Repeat : DDCBOpenRow : DDCBOpBills
+    Scroll : Vertical
+    Total  : DDCBOOpen
+
+[Line: DDCBOpBillsTrailer]
+    Fields : DDCBCtl, DDCBRowsL, DDCBOpRows, DDCBTotL, DDCBOpTot, DDCBScopeL, DDCBScopeV
+    Fields : DDCBFromL, DDCBFrom, DDCBToL, DDCBTo, DDCBCoL, DDCBCo, DDCBVerL, DDCBVer
+
+[Field: DDCBOpRows]
+    Type   : Number
+    Width  : 12
+    Set as : $$NumItems:DDCBOpBills
+
+[Field: DDCBOpTot]
+    Use    : DDCBAmtBase
+    Width  : 24
+    Set as : $$Total:DDCBOOpen
