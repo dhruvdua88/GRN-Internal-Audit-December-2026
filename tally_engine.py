@@ -41,7 +41,7 @@ REC = re.compile(rf'^"({DATE})","(.*?)","(.*?)","(.*?)","(.*?)","(.*)","({GUID})
 # ledger, Dr/Cr, debit, credit, amount, foreign-currency amount, line no, trailing
 REST = re.compile(r'^"(.*)","(Dr|Cr|)",([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),\s*$', re.S)
 # "v14 booking" layout: the same 14 columns, then 7 quoted text columns (Booking ID, Lead Pax, PAN, Started By,
-# UDF Text 27519, UDF Date 27550, UDF Date 27574). The five number columns are never quoted, which is what
+# UDF Text 27519, UDF Date 27550, UDF Date 27574); "v14 booking2" adds an 8th, UDF Date 27551. The five number columns are never quoted, which is what
 # separates them from the quoted booking columns (a blank Lead Pax must not be read as a blank Dr/Cr).
 REST_BOOKING = re.compile(r'^"(.*)","(Dr|Cr|)",([^,"]*),([^,"]*),([^,"]*),([^,"]*),([^,"]*),"(.*)",\s*$', re.S)
 LED_END = re.compile(rf'"{GUID}",\s*$')
@@ -64,8 +64,10 @@ DAYBOOK_SCHEMA = pa.schema([
     # Voucher-level values, repeated on every line of the voucher. Keep these LAST: older readers use the columns above.
     ("booking_id", pa.string()), ("lead_pax", pa.string()), ("pan", pa.string()), ("started_by", pa.string()),
     ("udf_text_27519", pa.string()), ("udf_date_27550", pa.date32()), ("udf_date_27574", pa.date32()),
+    ("udf_date_27551", pa.date32()),   # "v14 booking2" only
 ])
-BOOKING_COLS = ["booking_id", "lead_pax", "pan", "started_by", "udf_text_27519", "udf_date_27550", "udf_date_27574"]
+BOOKING_COLS = ["booking_id", "lead_pax", "pan", "started_by", "udf_text_27519", "udf_date_27550", "udf_date_27574",
+                "udf_date_27551"]
 LEDGER_SCHEMA = pa.schema([
     ("source_file", pa.string()), ("period_from", pa.date32()),
     ("ledger", pa.string()), ("parent_group", pa.string()), ("primary_group", pa.string()),
@@ -176,6 +178,7 @@ class TallyFile:
     max_date: date | None = None
     booking_lines: int = 0            # "v14 booking" files: lines that carry a Booking ID
     bad_booking_dates: int = 0        # ... and UDF dates that were not blank but could not be read as a date
+    repeat_lines: int = 0             # lines equal to an earlier line of the same voucher (ledger, Dr/Cr, amount)
 
     @property
     def has_booking(self) -> bool:
@@ -183,12 +186,18 @@ class TallyFile:
         return self.kind == "daybook" and "booking" in (self.layout or "").lower()
 
     @property
+    def booking_ncols(self) -> int:
+        """Booking columns after the 14 day book columns: 7 ("v14 booking"), 8 ("v14 booking2": + UDF Date 27551)."""
+        return 8 if "booking2" in (self.layout or "").lower() else 7
+
+    @property
     def name(self) -> str:
         return self.path.name
 
     @property
     def label(self) -> str:
-        return {"daybook": "Day book", "ledger": "Ledger list"}.get(self.kind, "Not recognised")
+        return {"daybook": "Day book", "ledger": "Ledger list",
+                "bills": "Bills outstanding file (not used here)"}.get(self.kind, "Not recognised")
 
 
 def detect(path: str | Path) -> TallyFile:
@@ -221,6 +230,7 @@ def detect(path: str | Path) -> TallyFile:
 
     footer = None
     for line in reversed(tail_txt.splitlines()):
+        line = line.lstrip("﻿")       # an empty export (0 rows) has the CONTROL line first, after the BOM
         if line.startswith('"CONTROL",'):
             footer = line
             break
@@ -238,6 +248,14 @@ def detect(path: str | Path) -> TallyFile:
     elif row[1:2] == ["Ledgers"]:
         tf.kind = "ledger"
         tf.footer_count = int(float(row[2])) if len(row) > 2 and row[2] else None
+    elif row[1:2] == ["Rows"] and kv.get("layout", "").lower().startswith("bills"):
+        # "DDCO Bills Outstanding CSV" (open bills / bill history / opening bills), e.g. from "DDCO Export All"
+        # into the same folder as the day book: recognised and set aside, not read by these tabs
+        tf.kind = "bills"
+        tf.layout = kv.get("layout")
+        tf.from_date = parse_date(kv.get("from", ""))
+        tf.to_date = parse_date(kv.get("to", "")) if kv.get("to") else None
+        return tf
     else:
         tf.problem = f"Unknown Tally export type ('{row[1] if len(row) > 1 else ''}')."
         return tf
@@ -276,8 +294,10 @@ def _iter_lines(tf: TallyFile, progress: Progress | None, base: float, span: flo
 def parse_daybook(tf: TallyFile, writer: pq.ParquetWriter, progress=None, base=0.0, span=0.0):
     cols = {k: [] for k in DAYBOOK_SCHEMA.names}
     dr_c = cr_c = 0
-    tf.rows = tf.rejects = tf.zero_lines = tf.booking_lines = tf.bad_booking_dates = 0
+    tf.rows = tf.rejects = tf.zero_lines = tf.booking_lines = tf.bad_booking_dates = tf.repeat_lines = 0
+    seen = set()    # (guid, ledger, Dr/Cr, cents): a TDL that walks each voucher twice repeats every line
     booking = tf.has_booking
+    nb = tf.booking_ncols
 
     def udf_date(s: str):
         s = s.strip()
@@ -307,10 +327,10 @@ def parse_daybook(tf: TallyFile, writer: pq.ParquetWriter, progress=None, base=0
             r = REST_BOOKING.match(m.group(8))
             if r:
                 # fields are separated by ","  - a comma or a quote inside a name is harmless; should a name hold
-                # the separator itself, the surplus goes to Lead Pax (the only free-text name among the seven)
+                # the separator itself, the surplus goes to Lead Pax (the only free-text name among them)
                 parts = r.group(8).split('","')
-                if len(parts) >= 7:
-                    extra = [parts[0], '","'.join(parts[1:-5])] + parts[-5:]
+                if len(parts) >= nb:
+                    extra = [parts[0], '","'.join(parts[1:-(nb - 2)])] + parts[-(nb - 2):]
                 else:
                     r = None
         if m and r is None:
@@ -353,6 +373,11 @@ def parse_daybook(tf: TallyFile, writer: pq.ParquetWriter, progress=None, base=0
         cols["fc_currency"].append(cur)
         cols["fc_amount"].append(fcv)
         cols["line_no"].append(ln_v)
+        k = (guid, led, drcr, cents)
+        if k in seen:
+            tf.repeat_lines += 1
+        else:
+            seen.add(k)
         if extra:
             bid = clean(extra[0].strip())
             cols["booking_id"].append(bid)
@@ -362,6 +387,7 @@ def parse_daybook(tf: TallyFile, writer: pq.ParquetWriter, progress=None, base=0
             cols["udf_text_27519"].append(clean(extra[4].strip()))
             cols["udf_date_27550"].append(udf_date(extra[5]))
             cols["udf_date_27574"].append(udf_date(extra[6]))
+            cols["udf_date_27551"].append(udf_date(extra[7]) if nb > 7 else None)
             tf.booking_lines += bid is not None
         else:
             for k in BOOKING_COLS:
@@ -485,7 +511,12 @@ class Runner:
         P = self.progress
         P(0.0, "Checking files…")
         files = [detect(p) for p in self.paths]
+        side = [f for f in files if f.kind == "bills"]   # bills outstanding files: recognised, not used here
+        files = [f for f in files if f.kind != "bills"]
         self.files = files
+        if side:
+            self.add("Bills outstanding files", "INFO", "Recognised and left aside (the trial balance and day book "
+                     "do not use them): " + ", ".join(f.name for f in side))
         bad = [f for f in files if f.problem]
         if not files:
             self.add("Files dropped", "FAIL", "No files were given.")
@@ -649,18 +680,30 @@ class Runner:
             (bad if msgs else ok).append(line)
         self.add("Day books match Tally's control totals", self.soft("FAIL") if bad else "PASS",
                  "\n".join(bad + ok))
+        twice = [f for f in daybooks if f.rows and f.repeat_lines * 4 >= f.rows]
+        if twice:   # Tally's own CONTROL count is doubled too, so the control check above cannot see this
+            self.add("Each line exported once", "FAIL", "\n".join(
+                f"{f.name}: {f.repeat_lines:,} of {f.rows:,} lines repeat an earlier line of the same voucher "
+                f"(same ledger and amount). The TDL walked the vouchers twice (Layout '{f.layout}'): re-export with "
+                f"DDCO_Tally_Exports_Final_v15.tdl." for f in twice))
         bk = [f for f in daybooks if f.has_booking]
         if bk:      # only when a "Day Book CSV + Booking details" file is present; plain day books add no line
             plain = [f for f in daybooks if not f.has_booking]
             bad_d = sum(f.bad_booking_dates for f in bk)
-            self.add("Booking details", "WARN" if bad_d else "INFO",
+            empty = [f for f in bk if f.rows and not f.booking_lines]
+            self.add("Booking details", "WARN" if bad_d or empty else "INFO",
                      "\n".join(f"{f.name}: {f.booking_lines:,} of {f.rows:,} lines carry a Booking ID"
                                + (f"; {f.bad_booking_dates:,} UDF dates could not be read as a date and are blank"
                                   if f.bad_booking_dates else "") for f in bk)
                      + ("\nNo booking details (plain day book export, columns left blank): "
                         + ", ".join(f.name for f in plain) if plain else "")
+                     + ("\nNo line carries a Booking ID in " + ", ".join(f.name for f in empty)
+                        + ". If the vouchers do have one in Tally, the booking fields were not declared when exporting: "
+                          "load DDCO_Tally_Exports_Final_v15.tdl alone (F1 > TDL & Add-On > F4), restart Tally and export again."
+                        if empty else "")
                      + "\nColumns: booking_id, lead_pax, pan, started_by, udf_text_27519, udf_date_27550, "
-                       "udf_date_27574 (voucher level, repeated on every line).")
+                       "udf_date_27574, udf_date_27551 (Layout 'v14 booking2' only) "
+                       "(voucher level, repeated on every line).")
         early = [f for f in daybooks if f.min_date and f.from_date and f.min_date < f.from_date]
         if early:
             self.add("Entries inside each file's period", "WARN",
@@ -983,7 +1026,7 @@ class Runner:
             summary["bookings"] = con.execute("""
                 SELECT booking_id, MAX(lead_pax) lead_pax, MAX(pan) pan, MAX(started_by) started_by,
                        MAX(udf_text_27519) udf_text_27519, MAX(udf_date_27550) udf_date_27550,
-                       MAX(udf_date_27574) udf_date_27574,
+                       MAX(udf_date_27574) udf_date_27574, MAX(udf_date_27551) udf_date_27551,
                        COUNT(DISTINCT voucher_guid) vouchers, COUNT(*) lines,
                        MIN(voucher_date) first_entry, MAX(voucher_date) last_entry,
                        ROUND(-SUM(CASE WHEN amount < 0 THEN amount ELSE 0 END),2) debit
@@ -1200,7 +1243,7 @@ def write_excel(path: Path, title: str, run: Runner, tb: dict | None, daybook_su
             if bookings is not None and len(bookings):
                 sheet(xw, bookings, "By Booking",
                       f"{title}{cur} - by Booking ID (from the 'Day Book CSV + Booking details' export)"
-                      + (" - first 1,000,000" if len(bookings) >= 1_000_000 else ""), money_from=12, total=True)
+                      + (" - first 1,000,000" if len(bookings) >= 1_000_000 else ""), money_from=13, total=True)
             notes = pd.DataFrame({"How to use the full data": [
                 "parquet\\daybook.parquet - every line, for SQL (DuckDB: SELECT * FROM 'parquet/daybook.parquet').",
                 "The .csv file - same data; open in Excel via Data > From Text/CSV (too many rows for one sheet), "
@@ -1209,7 +1252,8 @@ def write_excel(path: Path, title: str, run: Runner, tb: dict | None, daybook_su
                 "dr_cr, debit, credit, amount (signed, negative = Dr), fc_currency, fc_amount, line_no, "
                 "source_file, period_from.",
                 "Booking columns (filled only from the 'DDCO Day Book CSV + Booking details' export): booking_id, "
-                "lead_pax, pan, started_by, udf_text_27519, udf_date_27550, udf_date_27574 - voucher level, "
+                "lead_pax, pan, started_by, udf_text_27519, udf_date_27550, udf_date_27574, "
+                "udf_date_27551 (Layout 'v14 booking2' only) - voucher level, "
                 "repeated on every line. Example: SELECT * FROM 'parquet/daybook.parquet' WHERE booking_id = '...' "
                 "or lead_pax ILIKE '%name%'.",
                 "Ledger groups are not in the day book: drop the ledger list in the Trial Balance tab when you "

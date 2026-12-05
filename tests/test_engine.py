@@ -287,7 +287,8 @@ def booking_records():
 
 BASE_COLS = ["voucher_date", "voucher_type", "voucher_no", "reference", "party", "narration", "voucher_guid",
              "ledger", "dr_cr", "debit", "credit", "amount", "fc_currency", "fc_amount", "line_no"]
-BOOKING = ["booking_id", "lead_pax", "pan", "started_by", "udf_text_27519", "udf_date_27550", "udf_date_27574"]
+BOOKING = ["booking_id", "lead_pax", "pan", "started_by", "udf_text_27519", "udf_date_27550", "udf_date_27574",
+           "udf_date_27551"]
 
 
 def read_db(res):
@@ -323,6 +324,33 @@ def test_booking_layout_parses(tmp_path):
     assert set(BOOKING) <= set(csv.columns) and (csv.lead_pax == "Doe, Jane").sum() == 2
     by = pd.read_excel(res.excel, sheet_name="By Booking", header=2)
     assert list(by.booking_id[:2]) == ["BK-1001", "BK-1003"] and list(by.lines[:2]) == [2, 3]
+    assert df.udf_date_27551.isna().all()                                    # "v14 booking" has no check-out column
+
+
+def test_booking2_layout_reads_checkout(tmp_path):
+    """Layout "v14 booking2": an 8th booking column, UDF Date 27551 (check-out)."""
+    recs = [r + ('"13-Apr-26",' if '"BK-1001"' in r else '"",') for r in booking_records()]
+    f = as_layout(write_daybook(tmp_path / "db_b2.txt", recs), "v14 booking2")
+    d = detect(f)
+    assert (d.has_booking, d.booking_ncols) == (True, 8)
+    res = Runner([f], CONFIG, out_root=tmp_path / "out", mode="daybook").run()
+    assert status(res, "Every line read") == "PASS" and status(res, "Booking details") == "INFO"
+    df = read_db(res).sort_values("line_no").reset_index(drop=True)
+    r = df.iloc[0]
+    assert (r.booking_id, r.lead_pax, r.udf_text_27519) == ("BK-1001", "Doe, Jane", "note, with comma")
+    assert (str(r.udf_date_27550), str(r.udf_date_27574), str(r.udf_date_27551)) == ("2026-04-05", "2026-05-12", "2026-04-13")
+    assert df.iloc[4].lead_pax == 'Sam "Sammy" Roe' and pd.isna(df.iloc[4].udf_date_27551)
+    by = pd.read_excel(res.excel, sheet_name="By Booking", header=2)
+    assert str(by.udf_date_27551[0])[:10] == "2026-04-13"
+
+
+def test_booking_export_with_no_booking_id_warns(tmp_path):
+
+    blank = [r.replace('"BK-1001"', '""').replace('"BK-1003"', '""') for r in booking_records()]
+    f = as_layout(write_daybook(tmp_path / "db_blank.txt", blank), "v14 booking")
+    res = Runner([f], CONFIG, out_root=tmp_path / "out", mode="daybook").run()
+    c = next(c for c in res.checks if c.title == "Booking details")
+    assert c.status == "WARN" and "DDCO_Tally_Exports_Final_v15.tdl" in c.detail
 
 
 def test_plain_v14_parses_as_before_and_mixes_with_booking(tmp_path):
@@ -392,3 +420,37 @@ def test_golden(folder, tmp_path):
     rf = pd.read_excel(res.excel, sheet_name="Roll-forward Check", header=2)
     rf = rf[rf.ledger.notna() & (rf.as_at != "TOTAL")]
     assert (len(rf), round(rf.difference.sum(), 2)) == (exp["rf"][0], pytest.approx(exp["rf"][1], abs=0.01))
+
+
+def test_bills_file_in_folder_is_set_aside(tmp_path):
+    """'DDCO Export All' writes the bills files next to the day book: recognised, not read, no failure."""
+    db = as_layout(write_daybook(tmp_path / "Day book booking.txt", booking_records()), "v14 booking")
+    bills = tmp_path / "Creditors open bills.txt"
+    bills.write_text('"Creditor","Hotelbeds - INR","Hotelbeds","270-1","1-Aug-26","",-100.00,-100.00,"",-100.00,\r\n'
+                     '"CONTROL","Rows",1,"Total",-100.00,"Scope","Sundry Creditors","From","1-Apr-26","To","3-Apr-26",'
+                     '"Company","Test Co","Layout","bills v6",\r\n', encoding="utf-16", newline="")
+    d = detect(bills)
+    assert (d.kind, d.problem, d.layout) == ("bills", None, "bills v6")
+    res = Runner([db, bills], CONFIG, out_root=tmp_path / "out", mode="daybook").run()
+    assert status(res, "Files recognised") == "PASS" and status(res, "Bills outstanding files") == "INFO"
+    assert status(res, "Every line read") == "PASS"
+
+
+def test_empty_bills_file_is_recognised(tmp_path):
+    """A bills export with 0 rows is only the CONTROL line, straight after the UTF-16 BOM."""
+    f = tmp_path / "Creditors open bills.txt"
+    f.write_text('"CONTROL","Rows",0,"Total",,"Scope","Hotelbeds","From","1-Aug-26","To","5-Aug-26",'
+                 '"Company","Test Co","Layout","bills v6",\r\n', encoding="utf-16", newline="")
+    d = detect(f)
+    assert (d.kind, d.problem) == ("bills", None)
+
+
+def test_day_book_exported_twice_fails(tmp_path):
+    """The v14-booking TDL bug: every voucher walked twice, Tally's CONTROL count doubled with it."""
+    recs = booking_records()
+    f = as_layout(write_daybook(tmp_path / "db_twice.txt", recs + recs), "v14 booking")
+    res = Runner([f], CONFIG, out_root=tmp_path / "out", mode="daybook").run()
+    assert status(res, "Each line exported once") == "FAIL"
+    ok = as_layout(write_daybook(tmp_path / "db_once.txt", recs), "v14 booking")
+    res = Runner([ok], CONFIG, out_root=tmp_path / "out2", mode="daybook").run()
+    assert not any(c.title == "Each line exported once" for c in res.checks)

@@ -52,6 +52,7 @@ MODES = {
 HELP = """How to use
 
 DAY BOOK EXPORT tab - start analysing straight away
+ 0. The Tally TDL comes with the app: press 'Tally TDLs' (top right) - one file has every export.
  1. In Tally, export the Day Book (.txt) with the DDCO TDL.
  2. Drag the day book files (or their folder) onto the tab and press 'Export Day Books'.
  3. You get: a CSV (opens in Excel / Power BI), a Parquet file (for SQL) and an Excel summary
@@ -653,6 +654,7 @@ class App:
         top.pack(fill="x")
         ttk.Label(top, text="Tally TB Builder", font=("Segoe UI", 18, "bold")).pack(side="left")
         ttk.Button(top, text="Help", command=lambda: messagebox.showinfo("How to use", HELP)).pack(side="right")
+        ttk.Button(top, text="Tally TDLs", command=lambda: TDLDialog(root)).pack(side="right", padx=6)
 
         self.nb = ttk.Notebook(root)
         self.nb.pack(fill="both", expand=True, padx=14, pady=(6, 12))
@@ -670,6 +672,63 @@ class App:
                 "Still working", "Files are still being processed. Quit anyway?"):
             return
         self.root.destroy()
+
+
+# Tally TDLs shipped with the app (tally\ folder), in the order Tally must load them
+TDL_DIR = APP_DIR / "tally"
+TDLS = [
+    ("DDCO_Tally_Exports_Final_v15.tdl", "All exports in one file (load this one only)",
+     "Gateway of Tally menu items 'DDCO Day Book CSV', 'DDCO Day Book CSV + Booking details', 'DDCO Ledger "
+     "Masters CSV', 'DDCO Bills Outstanding CSV' (Open bills, Bill history with booking details, Opening "
+     "bills) and 'DDCO Export All' (one screen: folder + tick boxes, every file in one go), plus GRN's booking fields on vouchers: Booking ID, Lead Pax, PAN, Started By and "
+     "three date fields. Read only. Remove the older separate TDLs (tally\\older) from Tally first; do not load "
+     "it where GRN's own booking add-on is loaded."),
+]
+
+
+class TDLDialog(tk.Toplevel):
+    """Lists the Tally TDLs that come with the app and copies them where Tally can load them."""
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.title("Tally TDLs")
+        self.geometry("820x470")
+        f = ttk.Frame(self, padding=14)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="Tally TDLs for these exports", font=("Segoe UI", 13, "bold")).pack(anchor="w")
+        ttk.Label(f, wraplength=780, justify="left", text=(
+            "Load it in Tally (F1 Help > TDL & Add-On > F4 Manage Local TDLs), then close and reopen Tally: "
+            "Tally reads TDL files only when it starts. Editing tally.ini while Tally is running does not work - "
+            "Tally rewrites it from its own list.")).pack(anchor="w", pady=(4, 8))
+        for i, (fn, title, what) in enumerate(TDLS, 1):
+            ok = (TDL_DIR / fn).exists()
+            box = ttk.LabelFrame(f, text=f" {i}. {title} ", padding=8)
+            box.pack(fill="x", pady=3)
+            ttk.Label(box, text=fn + ("" if ok else "   (missing from the app folder)"),
+                      font=("Segoe UI", 10, "bold")).pack(anchor="w")
+            ttk.Label(box, text=what, wraplength=760, justify="left").pack(anchor="w")
+        b = ttk.Frame(f)
+        b.pack(fill="x", pady=(12, 0))
+        ttk.Button(b, text="Copy TDLs to a folder…", command=self.copy_to).pack(side="left")
+        ttk.Button(b, text="Copy tally.ini lines", command=self.ini_lines).pack(side="left", padx=6)
+        ttk.Button(b, text="Open TDL folder", command=lambda: os.startfile(TDL_DIR)).pack(side="left")
+        ttk.Button(b, text="Close", command=self.destroy).pack(side="right")
+
+    def copy_to(self):
+        import shutil
+        d = filedialog.askdirectory(parent=self, title="Folder to copy the Tally TDLs to")
+        if not d:
+            return
+        done = [fn for fn, _, _ in TDLS if (TDL_DIR / fn).exists() and shutil.copy2(TDL_DIR / fn, Path(d) / fn)]
+        messagebox.showinfo("Tally TDLs", f"Copied {len(done)} TDL file(s) to\n{d}\n\nLoad it in Tally (F4 Manage Local TDLs) and restart Tally.",
+                            parent=self)
+
+    def ini_lines(self):
+        lines = "\n".join(f"TDL={TDL_DIR / fn}" for fn, _, _ in TDLS)
+        self.clipboard_clear()
+        self.clipboard_append(lines)
+        messagebox.showinfo("Tally TDLs", "Copied to the clipboard - paste into tally.ini (after 'User TDL=Yes'):\n\n"
+                            + lines, parent=self)
 
 
 def log_error(text):

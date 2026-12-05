@@ -13,3 +13,6 @@ Internal Audit*/
 *.xlsx
 *.csv.gz
 *.zip
+
+# client data exports dropped into the app folder
+Amended Data */

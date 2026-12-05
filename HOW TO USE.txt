@@ -52,15 +52,22 @@ TALLY TB BUILDER - how to use
 
 Exporting from Tally (once per company)
 ---------------------------------------
-- Load the TDL in "tally\DDCO_DayBookCSV_v14.tdl" (F1 Help > TDL & Add-On > F4 Manage Local TDLs).
+- Load ONE TDL: "tally\DDCO_Tally_Exports_Final_v15.tdl" (F1 Help > TDL & Add-On > F4 Manage Local TDLs),
+  then close and reopen Tally. It has every export: Day Book, Day Book + Booking details, Ledger Masters
+  and Bills Outstanding. Remove the older separate TDLs (tally\older) from Tally's list first.
 - Gateway of Tally > Alt+F2 > set From AND To dates.
+- Quickest: "DDCO Export All" - one screen (folder + tick boxes) writes the day book with booking details,
+  the ledger list and the debtors / creditors bills files in one go, always ASCII. Then drop that whole
+  folder on the app: the bills files are recognised and left aside. Or run the single exports below.
 - Run "DDCO Day Book CSV" and "DDCO Ledger Masters CSV", format ASCII (Comma Delimited).
 - For a trial balance, the ledger list must cover the same period as the day books
   (e.g. From 1-Apr To 30-Sep). Then every ledger's closing is checked against Tally.
 - Booking details (optional): run "DDCO Day Book CSV + Booking details" instead of "DDCO Day Book CSV".
-  Load "tally\DDCO_GRN_UDF_v1.tdl" FIRST (before the day book TDL), otherwise the booking columns are blank.
   The app picks the extra columns up by itself (Booking ID, Lead Pax, PAN, Started By, UDF Text 27519,
-  UDF Date 27550, UDF Date 27574): they appear in the CSV / Parquet and in a "By Booking" summary sheet.
+  UDF Date 27550, UDF Date 27574, UDF Date 27551): they appear in the CSV / Parquet
+  and in a "By Booking" summary sheet. Older exports without the 27551 column (Layout "v14 booking")
+  are still read. If no line carries a Booking ID the app warns: usually Tally was not restarted after
+  loading the final TDL.
   Plain and booking day books can be mixed in one run; all checks work as before.
 
 
