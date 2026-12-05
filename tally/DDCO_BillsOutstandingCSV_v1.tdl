@@ -1,0 +1,563 @@
+;; =====================================================================
+;; DDCO Bills Outstanding CSV                                (bills v1)
+;; TallyPrime (written for Release 7.1, same technique as DDCO Day Book CSV v14)
+;; Separate from v14: all names start DDCB, so both TDLs can be loaded together.
+;;
+;; Load  : F1 Help > TDL & Add-On > F4 Manage Local TDLs > Yes > path of this file
+;; Run   : Gateway of Tally > Alt+F2 set period > "DDCO Bills Outstanding CSV"
+;;         1. Ledger or group : a group (Sundry Debtors, Sundry Creditors, or any
+;;                              sub-group) or ONE party ledger. Default Sundry Debtors.
+;;         2. File            : Open bills  or  Bill history
+;;         Accept (Ctrl+A) > Export screen: format ASCII (Comma Delimited), *.csv
+;;         Run it once per file you want, e.g. Debtors open, Debtors history,
+;;         Creditors open, Creditors history.
+;;
+;; Tally only extracts; everything else (ageing, on-account balance, matching
+;; payments to bills, Agst Ref with no bill, ties to the trial balance) is done
+;; locally from these files.
+;;
+;; FILE 1 - OPEN BILLS : every bill still pending as on the To date of Alt+F2,
+;;   including bills brought in as ledger opening bills (before the books start).
+;;   Columns: 1 Side (Debtor/Creditor), 2 Ledger, 3 Ledger Group, 4 Bill Ref,
+;;            5 Bill Date, 6 Due / Credit Period, 7 Bill Opening (base, -ve = Dr),
+;;            8 Pending (base, -ve = Dr), 9 Pending Forex Text (e.g. USD 1200.00;
+;;            no symbol = base currency), 10 Bill Opening Forex Text
+;;   Not in this file: On Account amounts (they are not bills). Locally:
+;;            ledger closing (v14 Ledger Masters CSV) - sum of Pending = on account.
+;;
+;; FILE 2 - BILL HISTORY : one row per bill allocation in the Alt+F2 period, i.e.
+;;   every invoice, payment, receipt, credit note, debit note or journal line on a
+;;   party ledger, with the bill it was set against.
+;;   Columns: 1 Voucher Date, 2 Voucher Type, 3 Voucher Number, 4 Reference No,
+;;            5 Narration, 6 Voucher GUID, 7 Ledger, 8 Bill Type (New Ref /
+;;            Agst Ref / Advance / On Account), 9 Bill Ref, 10 Bill Amount (base,
+;;            -ve = Dr), 11 Bill Forex Text, 12 Due / Credit Period,
+;;            13 Ledger Line Amount (base, -ve = Dr)
+;;   For the full life of a bill set From = the first day of the books.
+;;   Opening bills of a ledger (entered in the ledger master) have no voucher,
+;;   so they appear in File 1 only.
+;;   A party line without bill allocations (ledger not bill-wise) gives no row.
+;;   Col 13 repeats on every bill row of the same ledger line (sum col 10, not 13).
+;;
+;; Last row of both files: CONTROL, Rows, n, Total, x, Scope, name, From, date,
+;;   To, date, Company, name, Layout, bills v1
+;; Known limits: as in v14, ASCII export does not escape quotes or line breaks in
+;;   narrations; anchor on the Voucher GUID when reading.
+;; =====================================================================
+
+[#Menu: Gateway of Tally]
+    Add : Item : Before : @@locQuit : DDCO Bills Outstanding CSV : Call : DDCBRun
+
+;; ---------------------------------------------------------------------
+;; choices: ledger or group, and which file
+;; ---------------------------------------------------------------------
+[Variable: DDCBScope]
+    Type       : String
+    Persistent : No
+
+[Variable: DDCBWhich]
+    Type       : String
+    Persistent : No
+
+[System: Variable]
+    DDCBScope : "Sundry Debtors"
+    DDCBWhich : "Open bills"
+
+[Function: DDCBRun]
+    00 : MODIFY VARIABLE : DDCBAsk
+    10 : IF     : $$IsEmpty:##DDCBScope
+    20 :   MSG BOX : "DDCO Bills" : "Choose a ledger or a group."
+    30 :   RETURN
+    40 : END IF
+    50 : SET    : SVExportFormat : $$SysName:ASCII
+    60 : IF     : ##DDCBWhich = "Open bills"
+    70 :   EXPORT : DDCBOpenCSV
+    80 : ELSE
+    90 :   IF     : DDCBScopeIsLedger
+    100:     EXPORT : DDCBHistLedCSV
+    110:   ELSE
+    120:     EXPORT : DDCBHistGrpCSV
+    130:   END IF
+    140: END IF
+
+[Report: DDCBAsk]
+    Form  : DDCBAsk
+    Title : "DDCO Bills Outstanding CSV"
+
+[Form: DDCBAsk]
+    Part  : DDCBAsk
+    Width : 60% Page
+
+[Part: DDCBAsk]
+    Line : DDCBAskScope, DDCBAskWhich
+
+[Line: DDCBAskScope]
+    Fields : DDCBAskScopeT, DDCBAskScopeF
+
+[Line: DDCBAskWhich]
+    Fields : DDCBAskWhichT, DDCBAskWhichF
+
+[Field: DDCBAskScopeT]
+    Use   : Short Prompt
+    Set as: "Ledger or group"
+
+[Field: DDCBAskScopeF]
+    Use        : Name Field
+    Width      : 40
+    Modifies   : DDCBScope
+    Table      : List of Groups, List of Ledgers
+    Show Table : Always
+
+[Field: DDCBAskWhichT]
+    Use   : Short Prompt
+    Set as: "File"
+
+[Field: DDCBAskWhichF]
+    Use        : Name Field
+    Width      : 20
+    Modifies   : DDCBWhich
+    Table      : DDCBWhichList
+    Show Table : Always
+
+[Collection: DDCBWhichList]
+    Title     : "File"
+    List Name : "Open bills", "Bill history"
+
+[System: Formula]
+    DDCBScopeIsLedger : NOT $$IsEmpty:($Name:Ledger:##DDCBScope)
+    ;; a ledger is in scope when it is the chosen ledger or sits under the chosen group
+    DDCBLedInScope    : $$IsEqual:$DDCBLed:##DDCBScope OR $$IsLedOfGrp:$DDCBLed:##DDCBScope
+    DDCBIncludeVch    : (NOT $IsCancelled) AND (NOT $IsOptional)
+
+;; ---------------------------------------------------------------------
+;; shared fields
+;; ---------------------------------------------------------------------
+[Field: DDCBHdrBase]
+    Type  : String
+    Width : 30
+
+[Field: DDCBStrBase]
+    Type  : String
+    Width : 40
+
+[Field: DDCBAmtBase]
+    Type   : Amount
+    Format : "NoSymbol, NoComma, NoForex"
+    Width  : 20
+
+[Field: DDCBFxBase]
+    Type   : Amount
+    Format : "NoComma, Forex"
+    Width  : 40
+
+[Field: DDCBCtl]
+    Use    : DDCBStrBase
+    Set as : "CONTROL"
+
+[Field: DDCBRowsL]
+    Use    : DDCBStrBase
+    Set as : "Rows"
+
+[Field: DDCBTotL]
+    Use    : DDCBStrBase
+    Set as : "Total"
+
+[Field: DDCBScopeL]
+    Use    : DDCBStrBase
+    Set as : "Scope"
+
+[Field: DDCBScopeV]
+    Use    : DDCBStrBase
+    Width  : 80
+    Set as : ##DDCBScope
+
+[Field: DDCBFromL]
+    Use    : DDCBStrBase
+    Set as : "From"
+
+[Field: DDCBFrom]
+    Use    : DDCBStrBase
+    Set as : $$String:##SVFromDate:UniversalDate
+
+[Field: DDCBToL]
+    Use    : DDCBStrBase
+    Set as : "To"
+
+[Field: DDCBTo]
+    Use    : DDCBStrBase
+    Set as : $$String:##SVToDate:UniversalDate
+
+[Field: DDCBCoL]
+    Use    : DDCBStrBase
+    Set as : "Company"
+
+[Field: DDCBCo]
+    Use    : DDCBStrBase
+    Width  : 80
+    Set as : ##SVCurrentCompany
+
+[Field: DDCBVerL]
+    Use    : DDCBStrBase
+    Set as : "Layout"
+
+[Field: DDCBVer]
+    Use    : DDCBStrBase
+    Set as : "bills v1"
+
+;; =====================================================================
+;; FILE 1 - OPEN BILLS
+;; =====================================================================
+[Collection: DDCBOpenBills]
+    Type    : Bills
+    Fetch   : Name, Parent, BillDate, OpeningBalance, ClosingBalance, BillCreditPeriod
+    Compute : DDCBLed  : $Parent
+    Compute : BRef     : $Name
+    Compute : BDate    : $BillDate
+    Compute : BDue     : $BillCreditPeriod
+    Compute : BOpen    : $OpeningBalance
+    Compute : BPend    : $ClosingBalance
+    Filter  : DDCBLedInScope, DDCBBillPending
+
+[System: Formula]
+    DDCBBillPending : NOT $$IsEmpty:$BPend
+
+[Report: DDCBOpenCSV]
+    Form  : DDCBOpenCSV
+    Title : "DDCO Open Bills CSV"
+
+[Form: DDCBOpenCSV]
+    Part   : DDCBOpenHdrPart, DDCBOpenCSV
+    Height : 100% Page
+    Width  : 100% Page
+
+[Part: DDCBOpenHdrPart]
+    Line : DDCBOpenHdr
+
+[Part: DDCBOpenCSV]
+    Line   : DDCBOpenRow, DDCBOpenTrailer
+    Repeat : DDCBOpenRow : DDCBOpenBills
+    Scroll : Vertical
+    Total  : DDCBOPend
+
+[Line: DDCBOpenHdr]
+    Fields : DDCBOH1, DDCBOH2, DDCBOH3, DDCBOH4, DDCBOH5
+    Fields : DDCBOH6, DDCBOH7, DDCBOH8, DDCBOH9, DDCBOH10
+
+[Field: DDCBOH1]
+    Use    : DDCBHdrBase
+    Set as : "Side"
+
+[Field: DDCBOH2]
+    Use    : DDCBHdrBase
+    Set as : "Ledger"
+
+[Field: DDCBOH3]
+    Use    : DDCBHdrBase
+    Set as : "Ledger Group"
+
+[Field: DDCBOH4]
+    Use    : DDCBHdrBase
+    Set as : "Bill Ref"
+
+[Field: DDCBOH5]
+    Use    : DDCBHdrBase
+    Set as : "Bill Date"
+
+[Field: DDCBOH6]
+    Use    : DDCBHdrBase
+    Set as : "Due or Credit Period"
+
+[Field: DDCBOH7]
+    Use    : DDCBHdrBase
+    Set as : "Bill Opening Base"
+
+[Field: DDCBOH8]
+    Use    : DDCBHdrBase
+    Set as : "Pending Base"
+
+[Field: DDCBOH9]
+    Use    : DDCBHdrBase
+    Set as : "Pending Forex Text"
+
+[Field: DDCBOH10]
+    Use    : DDCBHdrBase
+    Set as : "Bill Opening Forex Text"
+
+[Line: DDCBOpenRow]
+    Fields : DDCBOSide, DDCBOLed, DDCBOGrp, DDCBORef, DDCBODate
+    Fields : DDCBODue, DDCBOOpen, DDCBOPend, DDCBOPendFx, DDCBOOpenFx
+
+[Field: DDCBOSide]
+    Use    : DDCBStrBase
+    Width  : 10
+    Set as : If $$IsLedOfGrp:$DDCBLed:$$GroupSundryDebtors Then "Debtor" Else +
+             If $$IsLedOfGrp:$DDCBLed:$$GroupSundryCreditors Then "Creditor" Else "Other"
+
+[Field: DDCBOLed]
+    Use    : DDCBStrBase
+    Width  : 80
+    Set as : $DDCBLed
+
+[Field: DDCBOGrp]
+    Use    : DDCBStrBase
+    Set as : $Parent:Ledger:$DDCBLed
+
+[Field: DDCBORef]
+    Use    : DDCBStrBase
+    Width  : 60
+    Set as : $BRef
+
+[Field: DDCBODate]
+    Use    : DDCBStrBase
+    Set as : $$String:$BDate:UniversalDate
+
+[Field: DDCBODue]
+    Use    : DDCBStrBase
+    Set as : $$String:$BDue
+
+[Field: DDCBOOpen]
+    Use    : DDCBAmtBase
+    Set as : $BOpen
+
+[Field: DDCBOPend]
+    Use    : DDCBAmtBase
+    Set as : $BPend
+
+[Field: DDCBOPendFx]
+    Use    : DDCBFxBase
+    Set as : $BPend
+
+[Field: DDCBOOpenFx]
+    Use    : DDCBFxBase
+    Set as : $BOpen
+
+[Line: DDCBOpenTrailer]
+    Fields : DDCBCtl, DDCBRowsL, DDCBORows, DDCBTotL, DDCBOTot, DDCBScopeL, DDCBScopeV
+    Fields : DDCBFromL, DDCBFrom, DDCBToL, DDCBTo, DDCBCoL, DDCBCo, DDCBVerL, DDCBVer
+
+[Field: DDCBORows]
+    Type   : Number
+    Width  : 12
+    Set as : $$NumItems:DDCBOpenBills
+
+[Field: DDCBOTot]
+    Use    : DDCBAmtBase
+    Width  : 24
+    Set as : $$Total:DDCBOPend
+
+;; =====================================================================
+;; FILE 2 - BILL HISTORY
+;; A group reads that group's vouchers only; a ledger reads that ledger's
+;; vouchers only, so Tally never walks the whole day book.
+;; =====================================================================
+[Collection: DDCBVchGrp]
+    Type       : Vouchers : Group
+    Child Of   : ##DDCBScope
+    Belongs To : Yes
+    Fetch      : Date, VoucherTypeName, VoucherNumber, Reference, Narration, GUID, IsCancelled, IsOptional
+    Fetch      : AllLedgerEntries.LedgerName, AllLedgerEntries.Amount
+    Fetch      : AllLedgerEntries.BillAllocations.Name, AllLedgerEntries.BillAllocations.BillType
+    Fetch      : AllLedgerEntries.BillAllocations.Amount, AllLedgerEntries.BillAllocations.BillCreditPeriod
+    Filter     : DDCBIncludeVch
+
+[Collection: DDCBVchLed]
+    Use      : DDCBVchGrp
+    Type     : Vouchers : Ledger
+    Child Of : ##DDCBScope
+
+;; nested walk: ledger line, then its bill allocations.
+;; $..x = the ledger line, $...x = the voucher
+[Collection: DDCBHistGrp]
+    Source Collection : DDCBVchGrp
+    Walk    : AllLedgerEntries, BillAllocations
+    Compute : VDate   : $...Date
+    Compute : VType   : $...VoucherTypeName
+    Compute : VNo     : $...VoucherNumber
+    Compute : VRef    : $...Reference
+    Compute : VNarr   : $...Narration
+    Compute : VGUID   : $...GUID
+    Compute : DDCBLed : $..LedgerName
+    Compute : LAmt    : $..Amount
+    Compute : BType   : $BillType
+    Compute : BRef    : $Name
+    Compute : BAmt    : $Amount
+    Compute : BDue    : $BillCreditPeriod
+    Filter  : DDCBLedInScope
+
+[Collection: DDCBHistLed]
+    Use               : DDCBHistGrp
+    Source Collection : DDCBVchLed
+
+[Report: DDCBHistGrpCSV]
+    Form  : DDCBHistGrpCSV
+    Title : "DDCO Bill History CSV"
+
+[Form: DDCBHistGrpCSV]
+    Part   : DDCBHistHdrPart, DDCBHistGrpCSV
+    Height : 100% Page
+    Width  : 100% Page
+
+[Report: DDCBHistLedCSV]
+    Form  : DDCBHistLedCSV
+    Title : "DDCO Bill History CSV"
+
+[Form: DDCBHistLedCSV]
+    Part   : DDCBHistHdrPart, DDCBHistLedCSV
+    Height : 100% Page
+    Width  : 100% Page
+
+[Part: DDCBHistHdrPart]
+    Line : DDCBHistHdr
+
+[Part: DDCBHistGrpCSV]
+    Line   : DDCBHistRow, DDCBHistTrailer
+    Repeat : DDCBHistRow : DDCBHistGrp
+    Scroll : Vertical
+    Total  : DDCBHBAmt
+
+[Part: DDCBHistLedCSV]
+    Line   : DDCBHistRow, DDCBHistTrailerL
+    Repeat : DDCBHistRow : DDCBHistLed
+    Scroll : Vertical
+    Total  : DDCBHBAmt
+
+[Line: DDCBHistHdr]
+    Fields : DDCBHH1, DDCBHH2, DDCBHH3, DDCBHH4, DDCBHH5, DDCBHH6, DDCBHH7
+    Fields : DDCBHH8, DDCBHH9, DDCBHH10, DDCBHH11, DDCBHH12, DDCBHH13
+
+[Field: DDCBHH1]
+    Use    : DDCBHdrBase
+    Set as : "Voucher Date"
+
+[Field: DDCBHH2]
+    Use    : DDCBHdrBase
+    Set as : "Voucher Type"
+
+[Field: DDCBHH3]
+    Use    : DDCBHdrBase
+    Set as : "Voucher Number"
+
+[Field: DDCBHH4]
+    Use    : DDCBHdrBase
+    Set as : "Reference No"
+
+[Field: DDCBHH5]
+    Use    : DDCBHdrBase
+    Set as : "Narration"
+
+[Field: DDCBHH6]
+    Use    : DDCBHdrBase
+    Set as : "Voucher GUID"
+
+[Field: DDCBHH7]
+    Use    : DDCBHdrBase
+    Set as : "Ledger"
+
+[Field: DDCBHH8]
+    Use    : DDCBHdrBase
+    Set as : "Bill Type"
+
+[Field: DDCBHH9]
+    Use    : DDCBHdrBase
+    Set as : "Bill Ref"
+
+[Field: DDCBHH10]
+    Use    : DDCBHdrBase
+    Set as : "Bill Amount Base"
+
+[Field: DDCBHH11]
+    Use    : DDCBHdrBase
+    Set as : "Bill Forex Text"
+
+[Field: DDCBHH12]
+    Use    : DDCBHdrBase
+    Set as : "Due or Credit Period"
+
+[Field: DDCBHH13]
+    Use    : DDCBHdrBase
+    Set as : "Ledger Line Amount Base"
+
+[Line: DDCBHistRow]
+    Fields : DDCBHDate, DDCBHType, DDCBHNo, DDCBHRef, DDCBHNarr, DDCBHGUID, DDCBHLed
+    Fields : DDCBHBType, DDCBHBRef, DDCBHBAmt, DDCBHBFx, DDCBHBDue, DDCBHLAmt
+
+[Field: DDCBHDate]
+    Use    : DDCBStrBase
+    Set as : $$String:$VDate:UniversalDate
+
+[Field: DDCBHType]
+    Use    : DDCBStrBase
+    Set as : $VType
+
+[Field: DDCBHNo]
+    Use    : DDCBStrBase
+    Set as : $VNo
+
+[Field: DDCBHRef]
+    Use    : DDCBStrBase
+    Set as : $VRef
+
+[Field: DDCBHNarr]
+    Use    : DDCBStrBase
+    Width  : 200
+    Set as : $VNarr
+
+[Field: DDCBHGUID]
+    Use    : DDCBStrBase
+    Set as : $VGUID
+
+[Field: DDCBHLed]
+    Use    : DDCBStrBase
+    Width  : 80
+    Set as : $DDCBLed
+
+[Field: DDCBHBType]
+    Use    : DDCBStrBase
+    Width  : 15
+    Set as : $BType
+
+[Field: DDCBHBRef]
+    Use    : DDCBStrBase
+    Width  : 60
+    Set as : $BRef
+
+[Field: DDCBHBAmt]
+    Use    : DDCBAmtBase
+    Set as : $BAmt
+
+[Field: DDCBHBFx]
+    Use    : DDCBFxBase
+    Set as : $BAmt
+
+[Field: DDCBHBDue]
+    Use    : DDCBStrBase
+    Set as : $$String:$BDue
+
+[Field: DDCBHLAmt]
+    Use    : DDCBAmtBase
+    Set as : $LAmt
+
+[Line: DDCBHistTrailer]
+    Fields : DDCBCtl, DDCBRowsL, DDCBHRows, DDCBTotL, DDCBHTot, DDCBScopeL, DDCBScopeV
+    Fields : DDCBFromL, DDCBFrom, DDCBToL, DDCBTo, DDCBCoL, DDCBCo, DDCBVerL, DDCBVer
+
+[Line: DDCBHistTrailerL]
+    Use    : DDCBHistTrailer
+    Delete : Fields
+    Fields : DDCBCtl, DDCBRowsL, DDCBHRowsL, DDCBTotL, DDCBHTot, DDCBScopeL, DDCBScopeV
+    Fields : DDCBFromL, DDCBFrom, DDCBToL, DDCBTo, DDCBCoL, DDCBCo, DDCBVerL, DDCBVer
+
+[Field: DDCBHRows]
+    Type   : Number
+    Width  : 12
+    Set as : $$NumItems:DDCBHistGrp
+
+[Field: DDCBHRowsL]
+    Type   : Number
+    Width  : 12
+    Set as : $$NumItems:DDCBHistLed
+
+[Field: DDCBHTot]
+    Use    : DDCBAmtBase
+    Width  : 24
+    Set as : $$Total:DDCBHBAmt
