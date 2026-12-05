@@ -56,6 +56,9 @@ DAY BOOK EXPORT tab - start analysing straight away
  2. Drag the day book files (or their folder) onto the tab and press 'Export Day Books'.
  3. You get: a CSV (opens in Excel / Power BI), a Parquet file (for SQL) and an Excel summary
     by month, voucher type and ledger. Nothing is produced if the files fail the checks.
+    Day books exported with 'DDCO Day Book CSV + Booking details' also carry Booking ID, Lead Pax,
+    PAN, Started By and three UDF columns: they are added to the CSV / Parquet, and the summary
+    gets a 'By Booking' sheet. Plain and booking day books can be dropped together.
 
 TRIAL BALANCE tab - tie-out
  1. Export the Day Book(s) AND the Ledger list. The ledger list must start on the
@@ -205,6 +208,7 @@ class Panel(ttk.Frame):
             note = tf.problem or ("not needed here - will be ignored" if skip else
                                   f"Tally: {tf.footer_count:,} {'lines' if tf.kind == 'daybook' else 'ledgers'}"
                                   + (f", to {fmt_d(tf.to_date)}" if tf.to_date else "")
+                                  + (", with booking details" if tf.has_booking else "")
                                   if tf.footer_count is not None else "")
             self.ftree.insert("", "end", iid=key, text=tf.name,
                               values=(tf.label, comp, fmt_d(tf.from_date), f"{tf.size / 1e6:,.1f} MB", note),

@@ -57,6 +57,11 @@ Exporting from Tally (once per company)
 - Run "DDCO Day Book CSV" and "DDCO Ledger Masters CSV", format ASCII (Comma Delimited).
 - For a trial balance, the ledger list must cover the same period as the day books
   (e.g. From 1-Apr To 30-Sep). Then every ledger's closing is checked against Tally.
+- Booking details (optional): run "DDCO Day Book CSV + Booking details" instead of "DDCO Day Book CSV".
+  Load "tally\DDCO_GRN_UDF_v1.tdl" FIRST (before the day book TDL), otherwise the booking columns are blank.
+  The app picks the extra columns up by itself (Booking ID, Lead Pax, PAN, Started By, UDF Text 27519,
+  UDF Date 27550, UDF Date 27574): they appear in the CSV / Parquet and in a "By Booking" summary sheet.
+  Plain and booking day books can be mixed in one run; all checks work as before.
 
 
 For the administrator

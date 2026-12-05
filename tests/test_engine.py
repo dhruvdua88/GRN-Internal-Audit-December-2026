@@ -255,6 +255,120 @@ def test_daybook_export_footer_mismatch_is_only_a_warning(tmp_path):
     assert res.status == "WARN" and list(res.out_dir.glob("*.csv"))
 
 
+# ----------------------------------------------------------------------------- "v14 booking" layout
+def bline(line, bid="", pax="", pan="", by="", t19="", d50="", d74=""):
+    """A day book line of the 'DDCO Day Book CSV + Booking details' export: 14 columns + 7 quoted text columns."""
+    return line + f'"{bid}","{pax}","{pan}","{by}","{t19}","{d50}","{d74}",'
+
+
+def as_layout(path, layout):
+    """Add Company / Layout to the CONTROL line, as the v14 TDL prints them."""
+    t = path.read_text(encoding="utf-16").rstrip("\r\n")
+    path.write_text(t + f'"Company","Test Co","Layout","{layout}",\r\n', encoding="utf-16", newline="")
+    return path
+
+
+def booking_records():
+    narr = 'Multi\nline "quoted" narration, with commas'
+    v1 = dict(bid="BK-1001", pax="Doe, Jane", pan="ABCDE1234F", by="ops1", t19="note, with comma",
+              d50="5-Apr-26", d74="12-May-26")
+    v3 = dict(bid="BK-1003", pax='Sam "Sammy" Roe', by="Dr")            # quotes in the name, a tricky Started By
+    return [
+        bline(dline("1-Apr-26", "1", "x", narr, g(1), 'TA "HO" LTD - Odessa', -500, 1), **v1),
+        bline(dline("1-Apr-26", "1", "x", narr, g(1), "Sales", 500, 2), **v1),
+        bline(dline("2-Apr-26", "2", "y", "receipt", g(2), "Bank", -500, 3)),                    # all blank
+        bline(dline("2-Apr-26", "2", "y", "receipt", g(2), 'TA "HO" LTD - Odessa', 500, 4)),
+        bline(dline("3-Apr-26", "3", "z", "pay agoda", g(3), "Agoda USD", -200, 5, fc="-UUSD 54.46"), **v3),
+        bline(dline("3-Apr-26", "3", "z", "pay agoda", g(3), "Bank", 200, 6), **v3),
+        bline(dline("3-Apr-26", "3", "z", "pay agoda", g(3), "Weird\x01Group Ledger", 0, 7)
+              .replace(",0.00,0.00,7,", ",,,7,"), **v3),
+    ]
+
+
+BASE_COLS = ["voucher_date", "voucher_type", "voucher_no", "reference", "party", "narration", "voucher_guid",
+             "ledger", "dr_cr", "debit", "credit", "amount", "fc_currency", "fc_amount", "line_no"]
+BOOKING = ["booking_id", "lead_pax", "pan", "started_by", "udf_text_27519", "udf_date_27550", "udf_date_27574"]
+
+
+def read_db(res):
+    return pd.read_parquet(res.out_dir / "parquet" / "daybook.parquet")
+
+
+def test_booking_layout_parses(tmp_path):
+    f = as_layout(write_daybook(tmp_path / "db_booking.txt", booking_records()), "v14 booking")
+    assert f.read_bytes()[:2] == b"\xff\xfe"                                                   # UTF-16, as Tally writes
+    d = detect(f)
+    assert (d.kind, d.layout, d.has_booking, d.footer_count, d.problem) == ("daybook", "v14 booking", True, 7, None)
+    res = Runner([f], CONFIG, out_root=tmp_path / "out", mode="daybook").run()
+    assert res.status in ("PASS", "WARN"), [(c.title, c.status, c.detail) for c in res.checks]
+    assert status(res, "Every line read") == "PASS"
+    assert status(res, "Day books match Tally's control totals") == "PASS"
+    assert status(res, "Booking details") == "INFO"
+    df = read_db(res).sort_values("line_no").reset_index(drop=True)
+    assert len(df) == 7 and round(df.amount.sum(), 2) == 0 and df.debit.sum() == pytest.approx(1200)
+    r = df.iloc[0]
+    assert (r.ledger, r.narration) == ('TA "HO" LTD - Odessa', 'Multi\nline "quoted" narration, with commas')
+    assert (r.booking_id, r.lead_pax, r.pan, r.started_by, r.udf_text_27519) == \
+        ("BK-1001", "Doe, Jane", "ABCDE1234F", "ops1", "note, with comma")
+    assert (str(r.udf_date_27550), str(r.udf_date_27574)) == ("2026-04-05", "2026-05-12")
+    assert df.iloc[1].booking_id == "BK-1001" and df.iloc[1].ledger == "Sales"
+    assert df.iloc[2:4][BOOKING].isna().all().all()                                             # blank -> null
+    assert (df.iloc[2].ledger, df.iloc[2].dr_cr, df.iloc[2].debit, df.iloc[2].line_no) == ("Bank", "Dr", 500, 3)
+    r = df.iloc[4]
+    assert (r.booking_id, r.lead_pax, r.started_by, r.fc_currency, r.fc_amount) == \
+        ("BK-1003", 'Sam "Sammy" Roe', "Dr", "UUSD", -54.46)
+    assert pd.isna(r.pan) and pd.isna(r.udf_date_27550)
+    assert df.iloc[6].booking_id == "BK-1003" and pd.isna(df.iloc[6].debit)                     # zero line
+    csv = pd.read_csv(next(res.out_dir.glob("*.csv")), encoding="utf-8-sig")
+    assert set(BOOKING) <= set(csv.columns) and (csv.lead_pax == "Doe, Jane").sum() == 2
+    by = pd.read_excel(res.excel, sheet_name="By Booking", header=2)
+    assert list(by.booking_id[:2]) == ["BK-1001", "BK-1003"] and list(by.lines[:2]) == [2, 3]
+
+
+def test_plain_v14_parses_as_before_and_mixes_with_booking(tmp_path):
+    (tmp_path / "plain").mkdir()
+    (tmp_path / "book").mkdir()
+    plain = as_layout(write_daybook(tmp_path / "plain" / "db.txt", q1_records()), "v14")
+    book = as_layout(write_daybook(tmp_path / "book" / "db.txt", booking_records()), "v14 booking")
+    assert not detect(plain).has_booking
+    rp = Runner([plain], CONFIG, out_root=tmp_path / "out_p", mode="daybook").run()
+    rb = Runner([book], CONFIG, out_root=tmp_path / "out_b", mode="daybook").run()
+    assert rp.status in ("PASS", "WARN") and not any(c.title == "Booking details" for c in rp.checks)
+    p, b = read_db(rp), read_db(rb)
+    assert len(p) == 7 and p[BOOKING].isna().all().all()                                        # extra columns null
+    pd.testing.assert_frame_equal(p[BASE_COLS], b[BASE_COLS])                                   # 14 columns identical
+    assert list(p.columns[:17]) == ["source_file", "period_from"] + BASE_COLS                    # old columns first
+    assert [c.status for c in rp.checks] == [c.status for c in rb.checks if c.title != "Booking details"]
+    csv = pd.read_csv(next(rp.out_dir.glob("*.csv")), encoding="utf-8-sig")
+    assert list(csv.columns) == ["source_file", "period_from"] + BASE_COLS                       # plain CSV unchanged
+    assert "By Booking" not in pd.ExcelFile(rp.excel).sheet_names
+
+    # mixed load: Q1 with booking details, Q2 plain, plus ledger lists -> trial balance still ties
+    f = good_set(tmp_path)
+    as_layout(write_daybook(f[0], booking_records()), "v14 booking")
+    res = run(f, tmp_path)
+    assert res.status in ("PASS", "WARN"), [(c.title, c.status, c.detail) for c in res.checks]
+    assert status(res, "Day books match") == "PASS" and status(res, "Trial balance agrees") == "PASS"
+    m = read_db(res)
+    assert len(m) == 9 and m.booking_id.notna().sum() == 5
+    assert m[m.source_file == "db_q2.txt"][BOOKING].isna().all().all()
+    tb = pd.read_parquet(res.out_dir / "parquet" / "trial_balance.parquet").set_index("ledger")
+    assert tb.loc["Bank", "closing_dr"] == pytest.approx(1000 + 500 - 200 + 100)
+
+
+def test_booking_columns_do_not_leak_into_plain_or_break_rejects(tmp_path):
+    # a 21-column line inside a file that says plain v14 is NOT silently accepted (plain files read as before)
+    f = as_layout(write_daybook(tmp_path / "db.txt", booking_records()), "v14")
+    res = Runner([f], CONFIG, out_root=tmp_path / "out", mode="daybook").run()
+    assert res.status == "FAIL" and status(res, "Every line read") == "FAIL"
+    # a booking file with an unreadable UDF date keeps the line and says so
+    recs = booking_records()
+    recs[0] = recs[0].replace('"5-Apr-26"', '"not a date"')
+    f2 = as_layout(write_daybook(tmp_path / "db2.txt", recs), "v14 booking")
+    res = Runner([f2], CONFIG, out_root=tmp_path / "out2", mode="daybook").run()
+    assert status(res, "Every line read") == "PASS" and status(res, "Booking details") == "WARN"
+
+
 # ----------------------------------------------------------------------------- golden (real data)
 GOLDEN = {
     "DMC": dict(dr=1_052_238_484.65, closing=292_643_083.62, rf=(315, -59_346.71)),
