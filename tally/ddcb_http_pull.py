@@ -67,6 +67,10 @@ class Tally:
         self.url, self.co, self.timeout, self.pause = url, company, timeout, pause
 
     def post(self, coll, frm=None, to=None, what=''):
+        # an empty or quoted value is read by Tally as a bad formula and blocks it with a box: never send one
+        for v in re.findall(r'<CHILDOF>(.*?)</CHILDOF>', coll):
+            if not v.strip() or '"' in v:
+                sys.exit(f'STOPPED before {what}: bad ledger/group name "{v}" - nothing was sent to Tally.')
         dates = (f'<SVFROMDATE TYPE="Date">{frm:%Y%m%d}</SVFROMDATE><SVTODATE TYPE="Date">{to:%Y%m%d}</SVTODATE>'
                  if frm else '')
         xml = (f'<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE>'
@@ -155,10 +159,12 @@ def main():
     sc = escape(a.scope)
     r = T.post(f'<TYPE>Ledger</TYPE><CHILDOF>{sc}</CHILDOF><BELONGSTO>Yes</BELONGSTO>'
                '<NATIVEMETHOD>Name, Parent</NATIVEMETHOD>', what='ledger list')
-    leds = [(name_of(l), t(l, 'PARENT')) for l in r.iter('LEDGER')]
+    # a ledger name (not a group) can come back as one blank entry: drop blanks
+    leds = [(name_of(l), t(l, 'PARENT')) for l in r.iter('LEDGER') if name_of(l)]
     if not leds:
         r = T.post('<TYPE>Ledger</TYPE><NATIVEMETHOD>Name, Parent</NATIVEMETHOD>', what='ledger list')
         leds = [(name_of(l), t(l, 'PARENT')) for l in r.iter('LEDGER') if name_of(l) == a.scope]
+    leds = [(n, p) for n, p in leds if n and p]
     if not leds:
         sys.exit(f'No ledger named or under "{a.scope}" in {a.company}')
     print(f'{len(leds)} ledgers: {", ".join(n for n, _ in leds)}')
