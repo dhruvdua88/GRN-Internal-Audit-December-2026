@@ -8,7 +8,8 @@
       ["How do we know a sale line and a purchase line belong to the same booking?", "By the reference in the narration: the BID number, else the GRN number (e.g. GRN-2609-1002). A line with neither is tied in through the customer invoice number it quotes (INV2627DMCC/...)."],
       ["A supplier can cancel and refund in full by a debit note. If that happens and the customer is not credited, what does the booking look like when you add all its lines?", "Sales still standing, supplier cost close to nil. The booking shows almost pure profit."],
       ["Is that profit real?", "Only if GRN is entitled to keep it (a non-refundable booking, or cancellation terms in GRN's favour). Otherwise GRN owes the customer a refund: a liability missing from the books."],
-      ["Why do we require the supplier side to be under 1% of sales, rather than exactly zero?", "To catch 'practically nothing left' while ignoring bookings where a real supplier cost remains (those are judged by the margin check BP2 instead)."]
+      ["Why do we require the supplier side to be under 1% of sales, rather than exactly zero?", "To catch 'practically nothing left' while ignoring bookings where a real supplier cost remains (those are judged by the margin check BP2 instead)."],
+      ["Before calling a purchase missing, where else could the supplier side be?", "Dated outside the audit period, filed under another booking number, bought for the same guest and check-in under another reference, or booked by a journal or paid directly. The RESULT at the start of each item says which one the search found - or that nothing was found anywhere in the file."]
     ],
     "rule": "List a booking when at least one customer invoice is still not credited, net sales are above {small_floor}, and the live supplier cost (excluding MST rebooking fees) is under 1% of net sales.",
     "example": ["Booking GRN-2609-1002: invoice 500 to Agent A. No purchase line anywhere in the period.", "Is it listed? What should the accounts team check first?", "Yes: invoice not credited, sales 500 > {small_floor}, supplier cost 0 < 1% of 500. First check whether the purchase was booked in an earlier period (we only see {period}), then whether the stay was cancelled with the supplier."],
@@ -59,7 +60,8 @@
       ["Where is the supplier confirmation in the books?", "In the purchase voucher's reference, or as the last word of the purchase narration (e.g. '... GRN-2607-17791 BTS9RW')."],
       ["Two bookings, one confirmation: name two ways that can happen.", "The same stay was bought (and paid) twice; or a booking was copied and the confirmation not updated."],
       ["When is one confirmation on several bookings normal?", "A group booking split into one invoice per guest: different guests, same stay dates."],
-      ["Why do we only look at bookings that still have a live supplier cost?", "If all but one were cancelled, only one purchase is really paid: no duplicate."]
+      ["Why do we only look at bookings that still have a live supplier cost?", "If all but one were cancelled, only one purchase is really paid: no duplicate."],
+      ["Three bookings share one confirmation. Which of them is a risk, and which is not?", "Only bookings that still carry supplier cost. If two do, for the same guest and check-in, one stay may be paid twice (POSSIBLE DUPLICATE). Different guests on the same check-in look like a package of rooms; if only one still carries cost, the rest were cancelled (a rebooking)."]
     ],
     "rule": "List purchases where one supplier confirmation is on two or more bookings that still carry a live supplier cost, unless it is a split group (each booking a different guest, all on the same check-in date).",
     "example": ["Confirmation ABC123 on GRN-1 (Mr X, 07-Sep) and GRN-2 (Mr X, 07-Sep), both with live cost.", "Group booking or duplicate?", "Duplicate signal: same guest on two bookings. Ask the supplier whether two rooms were really booked."],
@@ -243,7 +245,8 @@
       ["Story two?", "Two genuine, separate charges that happen to be equal (e.g. monthly fees)."],
       ["How can the books tell them apart?", "By the narrations: if they quote different transaction references (IDs, order numbers, dates), they are separate and left out."],
       ["Why also leave out pairs where the narration shows a charge split evenly?", "If the narration carries 2, 3, 4 or 5 times the amount, one charge was deliberately split."],
-      ["Which ledgers are not tested at all?", "Tax and bank or cash ledgers: the same tax amount or bank transfer often repeats for good reason. A ledger that is debited and credited to nil inside one journal is also ignored."]
+      ["Which ledgers are not tested at all?", "Tax and bank or cash ledgers: the same tax amount or bank transfer often repeats for good reason. A ledger that is debited and credited to nil inside one journal is also ignored."],
+      ["Two journals for the same amount. What would convince you they are the same entry twice, and what would clear them?", "Same: identical narrations, a shared reference or card settlement number, the same confirmation or guest and check-in (STRONG). Cleared: different months named in the narrations (LOW), or a later entry that reversed one of them."]
     ],
     "rule": "List pairs of journals within 7 days with the same amount (at least {journal_tenth}) on the same ledger and booking, unless their narrations carry different references or show an even split.",
     "example": ["J10 on 3-Sep and J14 on 5-Sep: Bank charges 120 each, both narrations 'bank charges'.", "Duplicate or not?", "Listed: same ledger, amount, within 7 days, no different references. Check the bank statement for two charges."],
@@ -260,7 +263,8 @@
       ["How do we know the 'usual' rate for a day?", "The median rate of all lines in that currency that day (at least 5 lines)."],
       ["How far off is too far?", "More than {rate_tol}% from the median."],
       ["What is the effect on the books if the rate is wrong?", "Income or cost is over- or under-stated by (foreign amount x rate gap); on party lines it later turns into an exchange gain or loss."],
-      ["The party ledger is named in one currency ('Expedia - USD') but the entry is tagged in another, and the rate used fits the ledger currency's usual rate. What is wrong?", "Only the currency tag: the amount in the books is right. The check sees this when the ledger name ends in a currency code and the rate is within {rate_tol}% of that currency's median rate for the whole period; the line is then shown with a nil amount."]
+      ["The party ledger is named in one currency ('Expedia - USD') but the entry is tagged in another, and the rate used fits the ledger currency's usual rate. What is wrong?", "Only the currency tag: the amount in the books is right. The check sees this when the ledger name ends in a currency code and the rate is within {rate_tol}% of that currency's median rate for the whole period; the line is then shown with a nil amount."],
+      ["A debit note reverses a purchase at a rate that is not the day's rate. Is that an error?", "Not necessarily. Some companies reverse at the original rate (no exchange difference on the booking), others at the day's rate. The item shows the original rate, the day's rate and what each would give; GRN's forex policy decides. If the rate matches neither, ask how it was chosen."]
     ],
     "rule": "List vouchers where a foreign-currency line is booked more than {rate_tol}% away from that day's median rate, with the effect of the gap; leave out effects under {small_floor}.",
     "example": ["Day's EUR median 4.30 AED; one invoice EUR 500 at 3.90.", "Effect?", "500 x (3.90 - 4.30) = -200 AED: income understated by 200 if 4.30 is right."],
@@ -328,7 +332,8 @@
       ["Why test parties?", "Test bookings in live books inflate or distort income and cost."],
       ["Why list small entries as a total?", "One-by-one listing of tiny shorts and excess is noise; the total still shows the size."],
       ["And if all the small entries on a ledger add up to less than the listing limit ({roundoff_list_min})?", "Then the line is left out: it is too small to report. Adding is done ignoring sign, so a debit and a credit cannot hide each other."],
-      ["Whose name is searched for the word 'test'?", "The party of the voucher. A balance left on a test party from an earlier period has no entry in this period: that is read from the trial balance by BS2."]
+      ["Whose name is searched for the word 'test'?", "The party of the voucher. A balance left on a test party from an earlier period has no entry in this period: that is read from the trial balance by BS2."],
+      ["A write-off is listed. What four things do you look for before accepting it?", "The approval (quoted in the narration, then obtained in writing), the purpose, the supporting references, and the balance it clears: the item shows the party's balance before and after, the share written off and the party's last other dealing. A write-off with no approval quoted is marked UNAUTHORISED? until one is produced."]
     ],
     "rule": "List entries on suspense, write-off, short & excess ledgers or 'test' parties of {roundoff_list_min} or more one by one (suspense and write-off always one by one); add the rest into one line per ledger, shown only when they add up, ignoring sign, to {roundoff_list_min} or more.",
     "example": ["SHORT & EXCESS: two entries in the period, a debit of 6.87 and a credit of 1.00. Take the listing limit as 20.", "What is shown?", "Nothing. Both are under the limit, and together (6.87 + 1.00 = 7.87, ignoring sign) they are still under it. Had there been ten such entries adding up to 60, one 'Small entries' line would show the net and the debits and credits behind it."],

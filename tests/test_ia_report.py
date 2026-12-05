@@ -36,7 +36,7 @@ def line(n, d, vt, vno, party, narr, ledger, amt, line_no, co=DMC):
                 amount=amt, fc_currency=None, fc_amount=amt, line_no=line_no)
 
 
-def make(tmp: Path, co=DMC, drop=None, unbalanced=False, extra=False):
+def make(tmp: Path, co=DMC, drop=None, unbalanced=False, extra=False, deep=False):
     d1, d2 = date(2026, 9, 1), date(2026, 9, 2)
     rows, k = [], 0
 
@@ -45,6 +45,13 @@ def make(tmp: Path, co=DMC, drop=None, unbalanced=False, extra=False):
         for led, amt in legs:
             k += 1
             rows.append(line(n, d, vt, vno, party, narr, led, amt, k, co))
+
+    def vfx(n, d, vt, vno, party, narr, legs, ccy, rate):
+        """A voucher in a foreign currency: each line's foreign amount is its own-currency amount divided by the rate."""
+        start = len(rows)
+        v(n, d, vt, vno, party, narr, legs)
+        for r in rows[start:]:
+            r["fc_currency"], r["fc_amount"] = ccy, round(r["amount"] / rate, 2)
 
     # booking 1: sale and purchase (normal)
     v(1, d1, "Online Booking", "INV2627DMCC/101", "Agent A", "INV2627DMCC/101 Mr.X 07-SEP-2026 09-SEP-2026 GRN-2609-1001 ABC123",
@@ -84,6 +91,49 @@ def make(tmp: Path, co=DMC, drop=None, unbalanced=False, extra=False):
         v(23, d2, "Receipt", "R2", "Agent A", bn, [("Bank", -75.0), ("Agent A", 75.0)])
         # the same supplier opened twice (SN1)
         led.append(("HOTEL SUPPLIER LLC", "Suppliers", "Sundry Creditors"))
+    if deep:    # meeting 04-Dec-2026, second round: F01, F04, F09, F14, F17 done completely
+        led += [("Agent D", "Overseas Parties", "Sundry Debtors"), ("Write Off", "Indirect Expenses", "Indirect Expenses"),
+                ("Test Agent", "Overseas Parties", "Sundry Debtors"), ("USD Agent", "Overseas Parties", "Sundry Debtors"),
+                ("USD Supplier", "Suppliers", "Sundry Creditors")]
+        sale, buy = (lambda p, a: [(p, -a), ("SALES WEB ONLINE", a)]), (lambda p, a: [("PURCHASE ONLINE", -a), (p, a)])
+        # F01 class 1: bought, refunded in full by the supplier, customer still billed
+        v(30, d1, "Online Booking", "INV2627DMCCX/1", "Agent A", "INV2627DMCCX/1 Mr.Ann Lee 20-SEP-2026 22-SEP-2026 GRN-2609-2001", sale("Agent A", 1000.0))
+        v(31, d1, "Online Purchase", "RF100", "Hotel Supplier", "INV2627DMCCX/1 Mr.Ann Lee 20-SEP-2026 22-SEP-2026 GRN-2609-2001 RF100", buy("Hotel Supplier", 900.0))
+        v(32, d2, "Debit Note", "RF100", "Hotel Supplier", "INV2627DMCCX/1 GRN-2609-2001 RF100 as per mail full refund from supplier",
+          [("Hotel Supplier", -900.0), ("PURCHASE ONLINE", 900.0)])
+        # F01 class 3: the purchase for the same guest and check-in is filed under another GRN
+        # (INTL narration style: "invoice,GUEST,check-in,check-out,confirmation,GRN")
+        v(33, d2, "Online Booking", "INV/26-27/INTL/000301", "Agent A", "INV/26-27/INTL/000301,BOB STONE,25-Sep-26,27-Sep-26,QQ200,GRN-202609-2002", sale("Agent A", 600.0))
+        v(34, d1, "Online Purchase", "QQ200", "Hotel Supplier", "INV/26-27/INTL/000399,BOB STONE,25-Sep-26,27-Sep-26,QQ200,GRN-202609-2999", buy("Hotel Supplier", 550.0))
+        # F04: one confirmation on two live bookings for the same guest and stay
+        for i, (g, no) in enumerate((("GRN-2609-3001", 3), ("GRN-2609-3002", 4))):
+            v(40 + i, d1, "Online Booking", f"INV2627DMCCX/{no}", "Agent B", f"INV2627DMCCX/{no} Mr.Cy Dean 18-SEP-2026 19-SEP-2026 {g}", sale("Agent B", 300.0))
+            v(42 + i, d1, "Online Purchase", "CONF777", "Hotel Supplier", f"INV2627DMCCX/{no} Mr.Cy Dean 18-SEP-2026 19-SEP-2026 {g} CONF777", buy("Hotel Supplier", 250.0))
+        # F14: the same supplier cost twice on one booking, no debit note
+        v(44, d1, "Online Booking", "INV2627DMCCX/5", "Agent B", "INV2627DMCCX/5 Mr.Di Ek 21-SEP-2026 23-SEP-2026 GRN-2609-4001", sale("Agent B", 800.0))
+        for n in (45, 46):
+            v(n, d1, "Online Purchase", f"PUR/9{n}", "Hotel Supplier", "INV2627DMCCX/5 Mr.Di Ek 21-SEP-2026 23-SEP-2026 GRN-2609-4001 DD400", buy("Hotel Supplier", 350.0))
+        # F14: a card settlement journal entered twice (STRONG) and two monthly fees (LOW)
+        card = "APISO T9RMAJCI 677225679 511162XXXXXX1715 CA 30479338 Settlement OK"
+        v(47, d2, "Journal", "J8", "Hotel Supplier", card, [("Hotel Supplier", -6000.0), ("Bank", 6000.0)])
+        v(48, d2, "Journal", "J9", "Hotel Supplier", card, [("Hotel Supplier", -6000.0), ("Bank", 6000.0)])
+        v(49, d1, "Journal", "J10", "Agent B", "management fee for SEPTEMBER 2026", [("Office Rent", -4000.0), ("Agent B", 4000.0)])
+        v(50, d2, "Journal", "J11", "Agent B", "management fee for OCTOBER 2026", [("Office Rent", -4000.0), ("Agent B", 4000.0)])
+        # F17: a write-off with no approval that clears the party, and a test posting
+        v(51, d1, "Online Booking", "INV2627DMCCX/6", "Agent D", "INV2627DMCCX/6 Mr.Fay 22-SEP-2026 GRN-2609-6001", sale("Agent D", 400.0))
+        v(52, d2, "Journal", "J12", "Agent D", "BEING AMOUNT WRITE OFF", [("Write Off", -400.0), ("Agent D", 400.0)])
+        v(53, d2, "Journal", "J13", "Test Agent", "test entry", [("Test Agent", -50.0), ("Bank", 50.0)])
+        # a request for approval is not an approval
+        v(54, d2, "Journal", "J14", "Agent B", "please give us approval for this write off", [("Write Off", -30.0), ("Agent B", 30.0)])
+        # another guest who shares the first name of booking GRN-2609-2001's guest, same check-in, under another GRN: not the same guest
+        v(35, d1, "Online Purchase", "ZZ1", "Hotel Supplier", "INV2627DMCCY/8 Mr.Ann Smith 20-SEP-2026 22-SEP-2026 GRN-2609-2888 ZZ1", buy("Hotel Supplier", 20.0))
+        # F09: five USD receipts a day set the usual rate (3.6725); a debit note reverses a USD purchase at 3.40; a receipt at rate 1
+        for i in range(5):
+            for d, n in ((d1, 60 + i), (d2, 65 + i)):
+                vfx(n, d, "Receipt", f"RU{n}", "USD Agent", f"usd receipt {n}", [("Bank", -367.25), ("USD Agent", 367.25)], "USD", 3.6725)
+        vfx(70, d1, "Online Purchase", "FXP1", "USD Supplier", "INV2627DMCCX/7 Mr.Gus Ho 25-SEP-2026 GRN-2609-7001 FXP1", buy("USD Supplier", 3672.5), "USD", 3.6725)
+        vfx(71, d2, "Debit Note", "FXP1", "USD Supplier", "INV2627DMCCX/7 GRN-2609-7001 FXP1 refund", [("USD Supplier", -3400.0), ("PURCHASE ONLINE", 3400.0)], "USD", 3.4)
+        vfx(72, d2, "Receipt", "RU99", "USD Agent", "usd typed as aed", [("Bank", -500.0), ("USD Agent", 500.0)], "USD", 1.0)
     db = pd.DataFrame(rows)
     lg = pd.DataFrame([dict(source_file="TrialBal.txt", period_from=d1, ledger=n, parent_group=p, primary_group=g, currency="AED",
                             bill_wise="No", opening=0.0, tally_col7=None, tally_col8=None, tally_col9=None, tally_col10=None,
@@ -301,6 +351,51 @@ def test_meeting_changes_04_dec_2026(tmp_path):
     assert bk.cell(r2, 4).value.date() == date(2026, 9, 1) and "INV2627DMCC/102" in bk.cell(r2, 27).value
     assert bw["Summary"].cell(15, 2).value == "=ROUND(B14-'Loss-making bookings'!O3,2)"
     assert bw["Not linked to booking"].cell(3, 4).value.startswith("=SUM(")
+
+
+def _rows(wb, word):
+    """{voucher no / key: (amount, detail)} of a finding sheet."""
+    ws = _sheet(wb, word)
+    return [(ws.cell(r, 4).value, ws.cell(r, 7).value, ws.cell(r, 8).value, ws.cell(r, 10).value) for r in range(13, ws.max_row + 1)]
+
+
+def test_five_checks_done_completely(tmp_path):
+    """Meeting 04-Dec-2026, second round: F01, F04, F09, F14 and F17 classify every item and show the evidence asked for."""
+    res = run(make(tmp_path, deep=True), tmp_path)
+    assert res.status in ("PASS", "WARN"), [(c.title, c.detail) for c in res.checks]
+    wb = openpyxl.load_workbook(res.excel)
+    bc1 = {k: d for _, k, _, d in _rows(wb, "Billed-no supplier")}
+    assert bc1["GRN-2609-2001"].startswith("RESULT: Supplier refunded in full, customer not credited")
+    assert "as per mail full refund" in bc1["GRN-2609-2001"] and "before check-in" in bc1["GRN-2609-2001"]
+    assert bc1["GRN-202609-2002"].startswith("RESULT: Supplier entry found under another booking reference")
+    assert "same guest and check-in on purchase QQ200" in bc1["GRN-202609-2002"] and "GRN-202609-2999" in bc1["GRN-202609-2002"]
+    assert "Guest BOB STONE" in bc1["GRN-202609-2002"]
+    assert bc1["GRN-2609-1002"].startswith("RESULT: No supplier entry anywhere in the file")
+    bc4 = _rows(wb, "Same supplier conf")
+    assert sorted(k for _, k, _, _ in bc4) == ["GRN-2609-3001", "GRN-2609-3002"]
+    assert all(a == 250.0 and d.startswith("RESULT: POSSIBLE DUPLICATE PURCHASE") and "CY DEAN" in d for _, _, a, d in bc4), "money at risk, not nil"
+    jv4 = {v: (a, d) for v, _, a, d in _rows(wb, "duplicate entries")}
+    assert jv4["J9"][1].startswith("RESULT: STRONG: identical narrations") and "credit-card" in jv4["J9"][1]
+    assert "as the earlier journal J8" in jv4["J9"][1] and "J8" not in jv4, "the later copy is listed, once"
+    assert jv4["J11"][1].startswith("RESULT: LOW: the narrations name different months (SEP / OCT)")
+    assert jv4["PUR/945"] [0] == 350.0 and jv4["PUR/945"][1].startswith("RESULT: STRONG: both quote customer invoice INV2627DMCCX/5")
+    fx = {v: (a, d) for v, _, a, d in _rows(wb, "exchange rate")}
+    assert "Reversal at neither the original rate nor the day's rate" in fx["FXP1"][1] and "Original purchase 01-09-2026 at 3.6725" in fx["FXP1"][1]
+    assert "(1 day later)" in fx["FXP1"][1] and "exchange difference" in fx["FXP1"][1] and fx["FXP1"][0] == -272.5
+    assert "Wrong currency tag: the rate is 1" in fx["RU99"][1]
+    ot = _rows(wb, "Test-suspense")
+    assert sorted(v for v, *_ in ot) == ["J12", "J13", "J14"], "a test voucher is listed once"
+    ot = {v: d for v, _, _, d in ot}
+    j12 = ot["J12"]
+    assert j12.startswith("RESULT: UNAUTHORISED? Write-off with NO APPROVAL QUOTED")
+    assert "Balance of Agent D before this entry -400.0, after 0.0 (plus = credit) - the entry clears the party" in j12
+    assert "edit log" in j12 and ot["J13"].startswith("RESULT: TEST POSTING")
+    assert ot["J14"].startswith("RESULT: UNAUTHORISED? Write-off with NO APPROVAL QUOTED"), "a request is not an approval"
+    assert "Other supplier entries" not in bc1["GRN-2609-2001"], "Ann Smith is not Ann Lee"
+    # part of the file: 2 Sep only. The sale of GRN-202609-2002 is on 2 Sep, the purchase for the same guest on 1 Sep (outside the dates)
+    part = IARunner([make(tmp_path / "p", deep=True)], CONFIG, out_root=tmp_path / "pout", date_from=date(2026, 9, 2), date_to=date(2026, 9, 2)).run()
+    pb = {k: d for _, k, _, d in _rows(openpyxl.load_workbook(part.excel), "Billed-no supplier")}
+    assert pb["GRN-202609-2002"].startswith("RESULT: Supplier entry found under another booking reference"), pb.get("GRN-202609-2002")
 
 
 def test_responses_carried_forward(tmp_path):
