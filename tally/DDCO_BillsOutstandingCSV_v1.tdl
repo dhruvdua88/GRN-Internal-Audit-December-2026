@@ -1,5 +1,6 @@
 ;; =====================================================================
-;; DDCO Bills Outstanding CSV                                (bills v3)
+;; DDCO Bills Outstanding CSV                                (bills v4)
+;; v4: single-ledger Bill history gave "Error in TDL, Line DDCBHistTrailerL" - fixed.
 ;; v3: Open bills and Opening bills fixed - they gave 0 rows (Tally lists bills only
 ;;     per ledger). Opening bills now come from the ledger masters.
 ;; v2: new choice "Opening bills" - every bill brought in as an opening bill,
@@ -44,7 +45,7 @@
 ;;   Col 13 repeats on every bill row of the same ledger line (sum col 10, not 13).
 ;;
 ;; Last row of both files: CONTROL, Rows, n, Total, x, Scope, name, From, date,
-;;   To, date, Company, name, Layout, bills v3
+;;   To, date, Company, name, Layout, bills v4
 ;;
 ;; FILE 3 - OPENING BILLS : every bill of the ledger(s) that has an opening amount
 ;;   (raised before the books start), whether still pending or settled since.
@@ -219,7 +220,7 @@
 
 [Field: DDCBVer]
     Use    : DDCBStrBase
-    Set as : "bills v3"
+    Set as : "bills v4"
 
 ;; =====================================================================
 ;; FILE 1 - OPEN BILLS
@@ -567,9 +568,9 @@
     Fields : DDCBCtl, DDCBRowsL, DDCBHRows, DDCBTotL, DDCBHTot, DDCBScopeL, DDCBScopeV
     Fields : DDCBFromL, DDCBFrom, DDCBToL, DDCBTo, DDCBCoL, DDCBCo, DDCBVerL, DDCBVer
 
+;; v4: defined in full - "Use + Delete : Fields" left the line with no fields
+;;     (Tally: Error in TDL, Line DDCBHistTrailerL, No 'FIELDS' or 'LINES')
 [Line: DDCBHistTrailerL]
-    Use    : DDCBHistTrailer
-    Delete : Fields
     Fields : DDCBCtl, DDCBRowsL, DDCBHRowsL, DDCBTotL, DDCBHTot, DDCBScopeL, DDCBScopeV
     Fields : DDCBFromL, DDCBFrom, DDCBToL, DDCBTo, DDCBCoL, DDCBCo, DDCBVerL, DDCBVer
 
