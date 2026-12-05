@@ -1,5 +1,7 @@
 ;; =====================================================================
-;; DDCO Bills Outstanding CSV                                (bills v2)
+;; DDCO Bills Outstanding CSV                                (bills v3)
+;; v3: Open bills and Opening bills fixed - they gave 0 rows (Tally lists bills only
+;;     per ledger). Opening bills now come from the ledger masters.
 ;; v2: new choice "Opening bills" - every bill brought in as an opening bill,
 ;;     settled ones included, so old bills show their date and amount.
 ;; TallyPrime (written for Release 7.1, same technique as DDCO Day Book CSV v14)
@@ -42,13 +44,15 @@
 ;;   Col 13 repeats on every bill row of the same ledger line (sum col 10, not 13).
 ;;
 ;; Last row of both files: CONTROL, Rows, n, Total, x, Scope, name, From, date,
-;;   To, date, Company, name, Layout, bills v2
+;;   To, date, Company, name, Layout, bills v3
 ;;
 ;; FILE 3 - OPENING BILLS : every bill of the ledger(s) that has an opening amount
 ;;   (raised before the books start), whether still pending or settled since.
-;;   Same 10 columns as File 1; Pending is 0 for a bill settled in full.
+;;   Same 10 columns as File 1, read from the ledger masters' bill-wise opening
+;;   details. Pending (col 8, 9) repeats the opening amount - it is NOT the
+;;   pending balance; the bill report works that out from the bill history.
 ;;   CONTROL Total = sum of the Bill Opening amounts.
-;;   Test it on ONE ledger first: Tally reads every bill of the ledger(s).
+;;   Light for Tally: it only reads ledger masters.
 ;; Known limits: as in v14, ASCII export does not escape quotes or line breaks in
 ;;   narrations; anchor on the Voucher GUID when reading.
 ;; =====================================================================
@@ -140,6 +144,7 @@
     ;; a ledger is in scope when it is the chosen ledger or sits under the chosen group
     DDCBLedInScope    : $$IsEqual:$DDCBLed:##DDCBScope OR $$IsLedOfGrp:$DDCBLed:##DDCBScope
     DDCBIncludeVch    : (NOT $IsCancelled) AND (NOT $IsOptional)
+    DDCBLedNameInScope : $$IsEqual:$Name:##DDCBScope OR $$IsLedOfGrp:$Name:##DDCBScope
 
 ;; ---------------------------------------------------------------------
 ;; shared fields
@@ -214,13 +219,22 @@
 
 [Field: DDCBVer]
     Use    : DDCBStrBase
-    Set as : "bills v2"
+    Set as : "bills v3"
 
 ;; =====================================================================
 ;; FILE 1 - OPEN BILLS
 ;; =====================================================================
+;; v3: Tally returns bills only for a named ledger, so the bills are read ledger by ledger
+;; (Loop Collection over the ledgers in scope). v1/v2 asked without a ledger and got 0 rows.
+[Collection: DDCBLedsInScope]
+    Type   : Ledger
+    Fetch  : Name, Parent
+    Filter : DDCBLedNameInScope
+
 [Collection: DDCBOpenBills]
-    Type    : Bills
+    Type            : Bills
+    Loop Collection : DDCBLedsInScope
+    Child Of        : $$LoopCollObj:$Name
     Fetch   : Name, Parent, BillDate, OpeningBalance, ClosingBalance, BillCreditPeriod
     Compute : DDCBLed  : $Parent
     Compute : BRef     : $Name
@@ -577,16 +591,24 @@
 ;; =====================================================================
 ;; FILE 3 - OPENING BILLS (v2)
 ;; =====================================================================
+;; v3: read from the bill-wise opening details in each ledger master (Ledger > Bill Allocations).
+;; Light for Tally: nothing is recalculated. Pending is not computed here (left blank).
+[Collection: DDCBOpLeds]
+    Type   : Ledger
+    Fetch  : Name, BillAllocations.Name, BillAllocations.BillDate, BillAllocations.OpeningBalance
+    Fetch  : BillAllocations.BillCreditPeriod
+    Filter : DDCBLedNameInScope
+
 [Collection: DDCBOpBills]
-    Type    : Bills
-    Fetch   : Name, Parent, BillDate, OpeningBalance, ClosingBalance, BillCreditPeriod
-    Compute : DDCBLed  : $Parent
+    Source Collection : DDCBOpLeds
+    Walk    : BillAllocations
+    Compute : DDCBLed  : $..Name
     Compute : BRef     : $Name
     Compute : BDate    : $BillDate
     Compute : BDue     : $BillCreditPeriod
     Compute : BOpen    : $OpeningBalance
-    Compute : BPend    : $ClosingBalance
-    Filter  : DDCBLedInScope, DDCBBillHasOpening
+    Compute : BPend    : $OpeningBalance
+    Filter  : DDCBBillHasOpening
 
 [System: Formula]
     DDCBBillHasOpening : NOT $$IsEmpty:$BOpen
