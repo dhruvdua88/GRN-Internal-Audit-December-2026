@@ -321,8 +321,7 @@ class Panel(ttk.Frame):
         self.detail.insert("1.0", f"{c.title}  -  {c.status}\n\n{c.detail}")
 
     def open(self, path):
-        if path and Path(path).exists():
-            os.startfile(path)
+        open_path(path, self)
 
 
 class IAPanel(ttk.Frame):
@@ -642,8 +641,7 @@ class IAPanel(ttk.Frame):
         self.detail.insert("1.0", f"{c.title}  -  {c.status}\n\n{c.detail}")
 
     def open(self, path):
-        if path and Path(path).exists():
-            os.startfile(path)
+        open_path(path, self)
 
 
 class OSPanel(ttk.Frame):
@@ -855,8 +853,7 @@ class OSPanel(ttk.Frame):
         self.detail.insert("1.0", f"{c.title}  -  {c.status}\n\n{c.detail}")
 
     def open(self, path):
-        if path and Path(path).exists():
-            os.startfile(path)
+        open_path(path, self)
 
 
 class App:
@@ -949,7 +946,7 @@ class TDLDialog(tk.Toplevel):
         b.pack(fill="x", pady=(12, 0))
         ttk.Button(b, text="Copy TDLs to a folder…", command=self.copy_to).pack(side="left")
         ttk.Button(b, text="Copy tally.ini lines", command=self.ini_lines).pack(side="left", padx=6)
-        ttk.Button(b, text="Open TDL folder", command=lambda: os.startfile(TDL_DIR)).pack(side="left")
+        ttk.Button(b, text="Open TDL folder", command=lambda: open_path(TDL_DIR, self)).pack(side="left")
         ttk.Button(b, text="Close", command=self.destroy).pack(side="right")
 
     def copy_to(self):
@@ -970,9 +967,35 @@ class TDLDialog(tk.Toplevel):
                             "and remove any other DDCO TDL line there:\n\n" + lines, parent=self)
 
 
+def open_path(path, parent=None):
+    """Open a file or folder with Windows. If that fails (no Excel, no file association, file gone),
+    say so with the full path and open the folder that holds it instead."""
+    if not path:
+        return
+    p = Path(path)
+    try:
+        os.startfile(p)
+    except OSError as e:
+        messagebox.showwarning("Could not open", f"Windows could not open:\n{p}\n\n({e})\n\n"
+                               "The folder that holds it is opened instead.", parent=parent)
+        folder = p if p.is_dir() else p.parent
+        if folder.exists():
+            try:
+                os.startfile(folder)
+            except OSError:
+                pass
+
+
 def log_error(text):
-    with open(APP_DIR / "app_error.log", "a", encoding="utf-8") as fh:
-        fh.write(text + "\n")
+    # the app folder may be read-only (e.g. installed under Program Files): fall back to Documents
+    for folder in (APP_DIR, Path.home() / "Documents" / "TB Builder Output"):
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            with open(folder / "app_error.log", "a", encoding="utf-8") as fh:
+                fh.write(text + "\n")
+            return
+        except OSError:
+            continue
 
 
 def main():

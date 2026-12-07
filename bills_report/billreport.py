@@ -25,11 +25,19 @@ ap.add_argument('--booking-formats', default=None, help='narration layouts for b
 ap.add_argument('--json', default=None, help='also write the key results to this JSON file (for the app)')
 ap.add_argument('--ledger-to', default=None, help='To date of --ledger-parquet (e.g. 2026-08-05); taken from the '
                 'TB Output folder name when not given')
+def tdate(v, errors='raise'):
+    """Tally date ('5-Aug-26', '05-Aug-2026', '2026-08-05' ...): fixed 2-digit-year layout first, then 4-digit, then day first."""
+    for f in ('%d-%b-%y', '%d-%b-%Y'):
+        r = pd.to_datetime(v, format=f, errors='coerce')
+        if pd.Series(r).notna().all():
+            return r
+    return pd.to_datetime(v, dayfirst=True, errors=errors, format='mixed')
+
 A = ap.parse_args(); src, out = A.src, A.out; BASE = A.base
 chk = pd.read_excel(src, 'Checks').set_index('Check')['Value']
 d = pd.read_excel(src, 'Bill History')
-asof = pd.to_datetime(chk['To'], format='%d-%b-%y')
-start = pd.to_datetime(chk['From'], format='%d-%b-%y')
+asof = tdate(chk['To'])
+start = tdate(chk['From'])
 books = pd.Timestamp(A.books_from) if A.books_from else start
 d['Voucher Date'] = pd.to_datetime(d['Voucher Date'])
 
@@ -66,7 +74,7 @@ if A.opening:
     m = op['Open Fx'].str.strip().str.extract(r'^(-?)\s*([A-Z]{3})?[^\d-]*(-?[\d,]+\.?\d*)$')
     fxv = pd.to_numeric(m[2].str.replace(',', ''), errors='coerce').abs()
     base = pd.to_numeric(op['Open Base'].str.replace(',', ''), errors='coerce')
-    add = pd.DataFrame({'Voucher Date': pd.to_datetime(op['Bill Date'], format='%d-%b-%y', errors='coerce'),
+    add = pd.DataFrame({'Voucher Date': tdate(op['Bill Date'], errors='coerce'),
                         'Voucher Type': 'Opening bill', 'Voucher Number': '', 'Reference No': '',
                         'Narration': 'Opening bill brought forward from before ' + books.strftime('%d-%b-%Y'),
                         'Voucher GUID': '', 'Ledger': op.Ledger,
@@ -430,7 +438,7 @@ if A.ledgers or A.ledger_parquet:
         _nz = lambda v: 0.0 if pd.isna(v) else float(v)
         for r in lp.to_dict('records'):
             cfx = _fx(r.get('closing_forex') or '')
-            led[r['ledger']] = dict(parent=r.get('parent_group') or '', ccy=r.get('currency') or '',
+            led[r['ledger']] = dict(parent=r.get('parent_group') or '', primary=r.get('primary_group') or '', ccy=r.get('currency') or '',
                                     bw=r.get('bill_wise') or '', op_from=_nz(r.get('opening')),
                                     cl_to=_nz(r.get('tally_col7')), cl_fx_ccy=cfx[0], cl_fx=cfx[1])
     else:
@@ -443,7 +451,7 @@ if A.ledgers or A.ledger_parquet:
             r = r[:-1] if r and r[-1] == '' else r
             if len(r) < 12: continue
             cfx = _fx(r[11]) if len(r) >= 14 else ('', np.nan)
-            led[r[0]] = dict(parent=r[1], ccy=r[3], bw=r[4], op_from=n_(r[5]), cl_to=n_(r[6]), cl_fx_ccy=cfx[0], cl_fx=cfx[1])
+            led[r[0]] = dict(parent=r[1], primary=r[2], ccy=r[3], bw=r[4], op_from=n_(r[5]), cl_to=n_(r[6]), cl_fx_ccy=cfx[0], cl_fx=cfx[1])
     hist_from = start
     full = n_open_in > 0 or d['Bill Type'].eq('Unallocated').any()
     T = []
@@ -490,7 +498,7 @@ if A.ledgers or A.ledger_parquet:
         tie['Open bills at To (Tally pending, base)'] = tie.Ledger.map(pend).fillna(0).round(2)
         tie['Not in any open bill (Tally closing - pending)'] = (tie['Tally closing at To (base)']
                                                                - tie['Open bills at To (Tally pending, base)']).round(2)
-    if len(tie) and pd.to_datetime(lkv.get('From', ''), format='%d-%b-%y', errors='coerce') == books:
+    if len(tie) and tdate(lkv.get('From', ''), errors='coerce') == books:
         # Ledgers file From = first day of the books: its opening is the books-start opening
         tie['Opening not in opening bills (ledger opening - opening bills)'] = [
             round(led[l]['op_from'] - o_, 2) for l, o_ in zip(tie.Ledger, tie['Opening bills + unallocated opening (base)'])]
@@ -502,8 +510,8 @@ if A.ledgers or A.ledger_parquet:
                         np.where(own.notna() & (own.abs() < 0.05), 'Ties in own currency; base gap = revaluation at the Tally rate',
                         np.where(at_rate, 'Ties in own currency: Tally values the bills at exactly ' + r_.round(2).astype(str)
                                  + ' (base gap = that revaluation, no voucher behind it)', 'Does not tie')))
-    lfrom = pd.to_datetime(lkv.get('From', ''), format='%d-%b-%y', errors='coerce')
-    lto = pd.to_datetime(lkv.get('To', ''), format='%d-%b-%y', errors='coerce')
+    lfrom = tdate(lkv.get('From', ''), errors='coerce')
+    lto = tdate(lkv.get('To', ''), errors='coerce')
     add('TIE TO TALLY (sheet Tie)')
     add('Ledgers file period', f"{lkv.get('From', '?')} to {lkv.get('To', '?')}",
         'must end on the same To date as the bill history' + ('' if lto == asof else f' - IT DOES NOT ({asof:%d-%b-%y})'))
@@ -560,8 +568,15 @@ if len(reco):
         _sc = str(chk.get('Scope', ''))
         for n_, L in _led.items():
             if L['parent'] == _sc and n_ not in set(reco.Ledger) and abs(L['cl_to']) >= 0.01:
-                reco.loc[len(reco)] = {'Ledger': n_, 'Side': 'Supplier', 'I. Balance per books (ledger closing)': round(L['cl_to'], 2),
-                                       'J. Difference unexplained (I - H): must be nil': round(L['cl_to'], 2)}
+                # its side: from its Tally group (Sundry Debtors / Creditors), else that of the other ledgers of
+                # the statement, else its balance (Tally: credit = plus)
+                pg = str(L.get('primary', '')).lower()
+                sd = ('Customer' if 'debtor' in pg else 'Supplier' if 'creditor' in pg else
+                      reco.Side.mode().iat[0] if reco.Side.notna().any() else
+                      'Customer' if L['cl_to'] < 0 else 'Supplier')
+                v = round(L['cl_to'] * (-1 if sd == 'Customer' else 1), 2)
+                reco.loc[len(reco)] = {'Ledger': n_, 'Side': sd, 'I. Balance per books (ledger closing)': v,
+                                       'J. Difference unexplained (I - H): must be nil': v}
         jcol = 'J. Difference unexplained (I - H): must be nil'
         reco['Result'] = np.where(reco[jcol].isna(), 'Ledger not in the books file',
                          np.where(reco[jcol].abs() <= 1, 'Agreed', 'Difference - to explain'))

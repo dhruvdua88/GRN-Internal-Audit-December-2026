@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import os
 import re
 import shutil
 import time
@@ -131,6 +132,26 @@ def clean(s: str | None) -> str | None:
 
 def norm_key(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def writable_root(root: Path) -> Path:
+    """root if a folder can be made in it, else Documents/TB Builder Output (read-only places: Program Files,
+    a network share, a CD)."""
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        t = root / f".tb_write_test_{os.getpid()}"
+        t.mkdir()
+        t.rmdir()
+        return root
+    except OSError:
+        alt = Path.home() / "Documents" / "TB Builder Output"
+        alt.mkdir(parents=True, exist_ok=True)
+        return alt
+
+
+def sql_path(p) -> str:
+    """A file path for a quoted SQL string: forward slashes, a ' doubled (D:/Clients/O'Brien/...)."""
+    return Path(p).as_posix().replace("'", "''")
 
 
 def fmt_d(d: date | None) -> str:
@@ -631,7 +652,7 @@ class Runner:
                 pos += sp
         self._check_daybooks(daybooks)
         self.con = duckdb.connect()
-        self.con.execute(f"CREATE VIEW d AS SELECT * FROM read_parquet('{db_path.as_posix()}')")
+        self.con.execute(f"CREATE VIEW d AS SELECT * FROM read_parquet('{sql_path(db_path)}')")
         self._check_overlap(daybooks)
         self.res.period_from = daybooks[0].from_date
         self.res.period_to = max((f.to_date or f.max_date) for f in daybooks if (f.to_date or f.max_date))
@@ -646,7 +667,7 @@ class Runner:
         led_path = pq_dir / "ledger.parquet"
         pq.write_table(pa.concat_tables(led_tables), led_path, compression="zstd")
         self._check_ledgers(ledgers)
-        self.con.execute(f"CREATE VIEW l AS SELECT * FROM read_parquet('{led_path.as_posix()}')")
+        self.con.execute(f"CREATE VIEW l AS SELECT * FROM read_parquet('{sql_path(led_path)}')")
         P(0.84, "Matching ledgers…")
         mapping = self._map_ledgers()
         if self.failed:
@@ -841,7 +862,12 @@ class Runner:
             tb = pd.concat([tb, pd.DataFrame([{
                 "ledger": "Difference in opening balances", "parent_group": "", "primary_group": "Difference in opening balances",
                 "opening": -open_diff, "debit": 0.0, "credit": 0.0, "lines": 0}])], ignore_index=True)
-            mid_year = not (of.from_date.month == 4 and of.from_date.day == 1)
+            # first month of the company's financial year: subsidiaries.yaml fy_start_month (default April)
+            try:
+                fy_m = int((getattr(self, "cfg", None) or {}).get("fy_start_month") or 4)
+            except (TypeError, ValueError):
+                fy_m = 4
+            mid_year = not (of.from_date.month == fy_m and of.from_date.day == 1)
             self.add("Opening balances agree (Dr = Cr)", "WARN",
                      f"Opening balances in {of.name} differ by {money(abs(open_diff))} "
                      f"({'Cr' if open_diff > 0 else 'Dr'} side larger). Shown as 'Difference in opening balances', "
@@ -1092,13 +1118,13 @@ class Runner:
 
     # ------------------------------------------------------------------ output
     def _work_dir(self) -> Path:
-        root = self.out_root or self.paths[0].parent
+        root = writable_root(self.out_root or self.paths[0].parent)
         p = root / f".tb_work_{int(time.time())}"
         p.mkdir(parents=True, exist_ok=True)
         return p
 
     def _final_dir(self, ok: bool) -> Path:
-        root = self.out_root or self.paths[0].parent
+        root = writable_root(self.out_root or self.paths[0].parent)
         stamp = datetime.now().strftime("%Y-%m-%d %H%M")
         kind = "Day Book Export" if self.mode == "daybook" else "TB Output"
         name = (f"{kind} - {self.res.company} - {fmt_d(self.res.period_from)} to {fmt_d(self.res.period_to)}"

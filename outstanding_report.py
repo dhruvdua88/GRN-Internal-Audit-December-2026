@@ -28,7 +28,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from tally_engine import Check, RunResult
+from tally_engine import Check, RunResult, writable_root
 
 APP_DIR = Path(__file__).parent
 SCRIPTS = APP_DIR / "bills_report"
@@ -310,6 +310,7 @@ class OSRunner:
 
     @staticmethod
     def _out_dir(root: Path, name: str) -> Path:
+        root = writable_root(root)                    # next to the files, or Documents\TB Builder Output
         p = root / name
         if p.exists():
             p = root / f"{name} ({datetime.now():%Y-%m-%d %H%M%S})"

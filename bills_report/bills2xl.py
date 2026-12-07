@@ -71,7 +71,8 @@ def read_file(src):
         data = data[1:]
     # pre-v7 group exports: a voucher with two in-scope ledgers came out twice, as two identical blocks
     repeats = 0
-    if cd.get('Layout', '').lower() < 'bills v7':
+    _lv = re.search(r'v(\d+)', cd.get('Layout', ''), re.I)          # compare the number: 'bills v10' is after v7
+    if not _lv or int(_lv.group(1)) < 7:
         runs = {}                                   # GUID -> list of contiguous blocks of rows
         for i, r in enumerate(data):
             g_ = r[5] if len(r) > 5 else ''

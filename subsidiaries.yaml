@@ -9,6 +9,9 @@
 #
 # audit_entity (optional): the company's audit code (DMCC, INC or AMAN), used by the Internal Audit tab to pick
 # its limits (ia_config/thresholds.csv) and country checks. Without it the DEFAULT limits are used.
+#
+# fy_start_month (optional): first month of the company's financial year, 1-12 (default 4 = April). Set 1 for a
+# January-December company, so a full-year run is not reported as starting mid-year.
 
 companies:
   "59b9cb5c-0f2d-44f7-b12d-6a2dfb6d7be6":

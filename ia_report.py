@@ -234,9 +234,17 @@ class IARunner:
 
     def run(self) -> IAResult:
         t0 = time.time()
+        self.con, self._bt = None, None
         try:
             self._run()
         finally:
+            # on any failure too: let the booking-profit thread finish, then close DuckDB (an open connection
+            # keeps its files locked on Windows until the app closes)
+            if self._bt is not None:
+                self._bt.join()
+            if self.con is not None:
+                self.con.close()
+                self.con = None
             self.res.seconds = time.time() - t0
         st = [c.status for c in self.res.checks]
         self.res.status = "FAIL" if "FAIL" in st else ("WARN" if "WARN" in st else "PASS")
@@ -274,7 +282,7 @@ class IARunner:
             except BaseException as e:  # noqa: BLE001 - raised again on the main thread
                 bid_err.append(e)
 
-        bt = threading.Thread(target=bid_job, name="booking-profit", daemon=True)
+        self._bt = bt = threading.Thread(target=bid_job, name="booking-profit", daemon=True)
         bt.start()
         ex, status = self._run_checks(checks, P)
         P(0.80, "Writing the internal audit report")
@@ -290,7 +298,6 @@ class IARunner:
         self.res.summary = (f"{n_find} findings, {len(ex):,} items listed; "
                             f"{sum(1 for c in checks if status[c.cid][0] == 'clean')} checks found nothing")
         P(1.0, "Done")
-        con.close()
 
     # ------------------------------------------------------------------ gates
     def _gate_previous(self) -> bool:
@@ -410,7 +417,8 @@ class IARunner:
         od = con.execute("select coalesce(sum(closing_dr-closing_cr),0) from raw_trial_balance where nature='Difference'").fetchone()[0]
         diff = con.execute("""select count(*) from raw_trial_balance t full join
               (select ledger, sum(coalesce(debit,0)) dr, sum(coalesce(credit,0)) cr from raw_daybook group by 1) x using(ledger)
-              where coalesce(t.nature,'')<>'Difference' and abs(coalesce(t.debit,0)-coalesce(x.dr,0))>0.01 or abs(coalesce(t.credit,0)-coalesce(x.cr,0))>0.01""").fetchone()[0]
+              where coalesce(t.nature,'')<>'Difference'
+                and (abs(coalesce(t.debit,0)-coalesce(x.dr,0))>0.01 or abs(coalesce(t.credit,0)-coalesce(x.cr,0))>0.01)""").fetchone()[0]
         status = "FAIL" if not tb_ok else ("WARN" if diff or abs(od) > TOL else "PASS")
         self._add("4. Trial balance agrees with the day book", status,
                   f"Trial balance: opening Dr {money(t[0])} / Cr {money(t[1])}; period Dr {money(t[2])} / Cr {money(t[3])}; "
@@ -528,8 +536,10 @@ class IARunner:
             if c.t("population_sql"):
                 try:
                     pop = int(con.execute(c.t("population_sql")).fetchone()[0])
-                except Exception:  # noqa: BLE001
+                except Exception as e:  # noqa: BLE001 - reported in the control check, the check itself still runs
                     pop = None
+                    errors.append(f"{c.cid}: population_sql in checks.csv failed ({str(e).splitlines()[0][:150]}) - "
+                                  "the 'population tested' count is left blank")
             if len(df):
                 df.insert(0, "check_id", c.cid)
                 frames.append(df)
