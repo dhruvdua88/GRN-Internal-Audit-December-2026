@@ -46,7 +46,9 @@ REST = re.compile(r'^"(.*)","(Dr|Cr|)",([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),\
 REST_BOOKING = re.compile(r'^"(.*)","(Dr|Cr|)",([^,"]*),([^,"]*),([^,"]*),([^,"]*),([^,"]*),"(.*)",\s*$', re.S)
 LED_END = re.compile(rf'"{GUID}",\s*$')
 LED = re.compile(
-    rf'^"(.*)","(.*?)","(.*?)","(.*?)","(.*?)",([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),"({GUID})",\s*$',
+    # final v15.1: two forex texts (closing, opening in the ledger's own currency) before the GUID
+    rf'^"(.*)","(.*?)","(.*?)","(.*?)","(.*?)",([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),'
+    rf'(?:"?([^,"]*)"?,"?([^,"]*)"?,)?"({GUID})",\s*$',
     re.S)
 FC = re.compile(r"^(-?)\s*([^\d\s.\-]+)?\s*(-?[\d.]+)$")
 CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")  # characters Excel rejects (keeps tab/newline)
@@ -76,6 +78,8 @@ LEDGER_SCHEMA = pa.schema([
     # (v12 exports: these columns ran to the end of the year and are not used)
     ("tally_col7", pa.float64()), ("tally_col8", pa.float64()), ("tally_col9", pa.float64()),
     ("tally_col10", pa.float64()), ("tally_col11", pa.float64()), ("ledger_guid", pa.string()),
+    # final v15.1: balance in the ledger's own currency, e.g. "USD 8175.82" (blank in older exports)
+    ("closing_forex", pa.string()), ("opening_forex", pa.string()),
 ])
 
 Progress = Callable[[float, str], None]
@@ -179,6 +183,7 @@ class TallyFile:
     booking_lines: int = 0            # "v14 booking" files: lines that carry a Booking ID
     bad_booking_dates: int = 0        # ... and UDF dates that were not blank but could not be read as a date
     repeat_lines: int = 0             # lines equal to an earlier line of the same voucher (ledger, Dr/Cr, amount)
+    empty: bool = False               # day book with no entries (a month without vouchers): only the CONTROL line
 
     @property
     def has_booking(self) -> bool:
@@ -263,6 +268,11 @@ def detect(path: str | Path) -> TallyFile:
     tf.to_date = parse_date(kv.get("to", "")) if kv.get("to") else None
     tf.layout = kv.get("layout", "v12") or "v12"
     first = head_txt.lstrip("﻿").splitlines()[0] if head_txt else ""
+    if tf.kind == "daybook" and first.startswith('"CONTROL",') and not tf.footer_count:
+        # a period with no vouchers (e.g. one month of "DDCO Export All (fast)", one file per month): the file is
+        # only its CONTROL line. Nothing to read and no GUID to name the company by: it is set aside.
+        tf.empty = True
+        return tf
     if tf.kind == "daybook" and not REC_START.match(first):
         tf.problem = "Day book layout not recognised (first line does not start with a date)."
     elif tf.from_date is None:
@@ -427,7 +437,8 @@ def parse_ledgers(tf: TallyFile, progress=None, base=0.0, span=0.0) -> pa.Table:
             if m:
                 g = m.groups()
                 rows.append([tf.name, tf.from_date, clean(g[0]) or "", clean(g[1]), clean(g[2]), clean(g[3]),
-                             clean(g[4]), num(g[5]), num(g[6]), num(g[7]), num(g[8]), num(g[9]), num(g[10]), g[11]])
+                             clean(g[4]), num(g[5]), num(g[6]), num(g[7]), num(g[8]), num(g[9]), num(g[10]), g[13],
+                             clean(g[11]), clean(g[12])])
                 tf.rows += 1
             else:
                 tf.rejects += 1
@@ -513,13 +524,22 @@ class Runner:
         files = [detect(p) for p in self.paths]
         side = [f for f in files if f.kind == "bills"]   # bills outstanding files: recognised, not used here
         files = [f for f in files if f.kind != "bills"]
+        # day books with no entries (a month without vouchers, from a one-file-per-month export): set aside, but
+        # their periods still count when looking for a gap between day books
+        self.empty_daybooks = [f for f in files if f.empty]
+        files = [f for f in files if not f.empty]
         self.files = files
         if side:
             self.add("Bills outstanding files", "INFO", "Recognised and left aside (the trial balance and day book "
                      "do not use them): " + ", ".join(f.name for f in side))
+        if self.empty_daybooks:
+            self.add("Day books with no entries", "INFO", "No vouchers in the period of these files (only Tally's "
+                     "control line), so there is nothing to read: " + ", ".join(
+                         f"{f.name} ({fmt_d(f.from_date)} to {fmt_d(f.to_date)})" for f in self.empty_daybooks))
         bad = [f for f in files if f.problem]
         if not files:
-            self.add("Files dropped", "FAIL", "No files were given.")
+            self.add("Files dropped", "FAIL", "The day books given have no entries, so there is nothing to build from."
+                     if self.empty_daybooks else "No files were given.")
         elif bad:
             self.add("Files recognised", "FAIL", "\n".join(f"{f.name}: {f.problem}" for f in bad))
         else:
@@ -685,7 +705,7 @@ class Runner:
             self.add("Each line exported once", "FAIL", "\n".join(
                 f"{f.name}: {f.repeat_lines:,} of {f.rows:,} lines repeat an earlier line of the same voucher "
                 f"(same ledger and amount). The TDL walked the vouchers twice (Layout '{f.layout}'): re-export with "
-                f"DDCO_Tally_Exports_Final_v15.tdl." for f in twice))
+                f"DDCO_Tally_Exports_Fast_v16.tdl (or DDCO_Tally_Exports_Final_v15.tdl)." for f in twice))
         bk = [f for f in daybooks if f.has_booking]
         if bk:      # only when a "Day Book CSV + Booking details" file is present; plain day books add no line
             plain = [f for f in daybooks if not f.has_booking]
@@ -699,7 +719,8 @@ class Runner:
                         + ", ".join(f.name for f in plain) if plain else "")
                      + ("\nNo line carries a Booking ID in " + ", ".join(f.name for f in empty)
                         + ". If the vouchers do have one in Tally, the booking fields were not declared when exporting: "
-                          "load DDCO_Tally_Exports_Final_v15.tdl alone (F1 > TDL & Add-On > F4), restart Tally and export again."
+                          "load ONE DDCO TDL alone - DDCO_Tally_Exports_Fast_v16.tdl or DDCO_Tally_Exports_Final_v15.tdl - "
+                          "(F1 > TDL & Add-On > F4), restart Tally and export again."
                         if empty else "")
                      + "\nColumns: booking_id, lead_pax, pan, started_by, udf_text_27519, udf_date_27550, "
                        "udf_date_27574, udf_date_27551 (Layout 'v14 booking2' only) "
@@ -725,9 +746,15 @@ class Runner:
         for a, b in zip(daybooks, daybooks[1:]):
             if a.max_date and b.min_date and b.min_date <= a.max_date:
                 msgs.append(f"{a.name} runs to {fmt_d(a.max_date)} but {b.name} starts {fmt_d(b.min_date)}")
-            if a.max_date and b.from_date and (b.from_date - a.max_date).days > 1:
-                gaps.append(f"No entries between {fmt_d(a.max_date)} ({a.name}) and {fmt_d(b.from_date)} "
-                            f"({b.name}). Check that no day book is missing.")
+        # a gap = days that no file's period covers. A file that prints its To date (v13 TDL onwards) covers up to
+        # that date even if its last entry is earlier; older files are taken to end at their last entry. Day books
+        # with no entries (set aside above) cover their period too.
+        spans = sorted(((f.from_date, f.to_date or f.max_date, f.name) for f in
+                        list(daybooks) + list(getattr(self, "empty_daybooks", [])) if f.from_date), key=lambda t: t[0])
+        for (_, a_end, a_name), (b_from, _, b_name) in zip(spans, spans[1:]):
+            if a_end and (b_from - a_end).days > 1:
+                gaps.append(f"No entries between {fmt_d(a_end)} ({a_name}) and {fmt_d(b_from)} "
+                            f"({b_name}). Check that no day book is missing.")
         dups = self.con.execute("""SELECT COUNT(*) FROM (SELECT voucher_guid FROM d GROUP BY 1
                                    HAVING COUNT(DISTINCT source_file) > 1)""").fetchone()[0]
         if dups:

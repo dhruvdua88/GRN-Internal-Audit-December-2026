@@ -454,3 +454,90 @@ def test_day_book_exported_twice_fails(tmp_path):
     ok = as_layout(write_daybook(tmp_path / "db_once.txt", recs), "v14 booking")
     res = Runner([ok], CONFIG, out_root=tmp_path / "out2", mode="daybook").run()
     assert not any(c.title == "Each line exported once" for c in res.checks)
+
+
+def test_ledger_list_with_forex_columns_parses(tmp_path):
+    """final v15.1 Ledgers file: Closing/Opening Forex Text before the GUID; older 12-column rows still read."""
+    from tally_engine import parse_ledgers
+    g = "2aea17d5-b099-4821-b5a0-aa7a9b54e4a2-0000"
+    f = tmp_path / "Ledgers.txt"
+    f.write_text(
+        f'"HOTEL BEDS - USD","Hotelbeds","Sundry Creditors","USD","Yes",-10,20,-10,0,30,20,"USD 0.21","-USD 0.11","{g}0001",\r\n'
+        f'"Cash","Cash-in-Hand","Cash-in-Hand","","No",5,5,5,0,0,5,"{g}0002",\r\n'
+        '"CONTROL","Ledgers",2,"From","1-Aug-26","To","5-Aug-26","Company","Test Co","Layout","v14",\r\n',
+        encoding="utf-16", newline="")
+    tf = detect(f)
+    t = parse_ledgers(tf).to_pandas().set_index("ledger")
+    assert tf.rejects == 0 and len(t) == 2
+    assert t.loc["HOTEL BEDS - USD", "closing_forex"] == "USD 0.21"
+    assert t.loc["HOTEL BEDS - USD", "opening_forex"] == "-USD 0.11"
+    assert t.loc["HOTEL BEDS - USD", "ledger_guid"] == g + "0001"
+    assert t.loc["Cash", "closing_forex"] is None and t.loc["Cash", "tally_col11"] == 5
+
+
+# ----------------------------------------------------------------------------- one day book file per month
+def month_file(path, records, from_, to_):
+    """A day book as "DDCO Export All (fast)" writes it with One file per month: its own CONTROL line with the
+    month's From / To; Vouchers is always 0 in the fast TDL. A month with no vouchers is the CONTROL line alone."""
+    import re
+    dr = sum(float(m.group(1) or 0) for r in records for m in [re.search(r'"(?:Dr|Cr)",([^,]*),', r)])
+    tot = f"{dr:.2f}" if records else ""
+    body = list(records) + [
+        f'"CONTROL","Vouchers",0,"Lines",{len(records)},"Dr total",{tot},"Cr total",{tot},"From","{from_}",'
+        f'"To","{to_}","Company","Test Co","Layout","v14",']
+    path.write_text("\r\n".join(body) + "\r\n", encoding="utf-16", newline="")
+    return path
+
+
+def monthly_set(tmp_path):
+    jul = [dline("1-Jul-26", "4", "w", "sale", g(4), "Bank", -100, 1),
+           dline("1-Jul-26", "4", "w", "sale", g(4), "Sales", 100, 2)]
+    return [month_file(tmp_path / "Day book booking 1-Apr-26 to 30-Apr-26.txt", q1_records(), "1-Apr-26", "30-Apr-26"),
+            month_file(tmp_path / "Day book booking 1-May-26 to 31-May-26.txt", [], "1-May-26", "31-May-26"),
+            month_file(tmp_path / "Day book booking 1-Jun-26 to 30-Jun-26.txt", [], "1-Jun-26", "30-Jun-26"),
+            month_file(tmp_path / "Day book booking 1-Jul-26 to 31-Jul-26.txt", jul, "1-Jul-26", "31-Jul-26"),
+            write_ledgers_v13(tmp_path / "Ledgers 1-Apr-26 to 31-Jul-26.txt", V13_ROWS, "1-Apr-26", "31-Jul-26")]
+
+
+def test_monthly_day_books_build_the_same_trial_balance(tmp_path):
+    """Four monthly files (two of them months without vouchers) + ONE ledger list for the whole period."""
+    f = monthly_set(tmp_path)
+    empty = detect(f[1])
+    assert (empty.kind, empty.empty, empty.problem, str(empty.from_date), str(empty.to_date)) == \
+           ("daybook", True, None, "2026-05-01", "2026-05-31")
+    res = run(f, tmp_path)
+    assert res.status in ("PASS", "WARN"), [(c.title, c.status, c.detail) for c in res.checks]
+    assert status(res, "Files recognised") == "PASS"
+    assert status(res, "Day books with no entries") == "INFO"
+    assert status(res, "Day books match") == "PASS"
+    assert status(res, "Day book periods do not overlap") == "PASS"
+    assert status(res, "Closing balances agree with Tally") == "PASS"
+    # the two empty months cover May and June, and April's file runs to 30-Apr although its last entry is 3-Apr
+    assert not any(c.title == "No gap between day books" for c in res.checks)
+    assert (str(res.period_from), str(res.period_to)) == ("2026-04-01", "2026-07-31")
+    tb = pd.read_parquet(res.out_dir / "parquet" / "trial_balance.parquet").set_index("ledger")
+    assert tb.loc["Bank", "closing_dr"] == pytest.approx(1000 + 500 - 200 + 100)
+    assert tb.closing_dr.sum() == pytest.approx(tb.closing_cr.sum())
+
+
+def test_missing_month_is_flagged(tmp_path):
+    """Leave out the two empty months: the gap between 30-Apr and 1-Jul is reported."""
+    f = monthly_set(tmp_path)
+    res = run([f[0], f[3], f[4]], tmp_path)
+    c = next(c for c in res.checks if c.title == "No gap between day books")
+    assert c.status == "WARN" and "30-Apr-2026" in c.detail and "01-Jul-2026" in c.detail
+
+
+def test_same_month_twice_fails(tmp_path):
+    """The same month dropped twice (two copies of a monthly file) is still caught."""
+    f = monthly_set(tmp_path)
+    copy = tmp_path / "copy of april.txt"
+    copy.write_bytes(f[0].read_bytes())
+    res = run(f + [copy], tmp_path)
+    assert status(res, "Day book periods do not overlap") == "FAIL"
+
+
+def test_only_empty_day_books_is_a_clear_failure(tmp_path):
+    f = monthly_set(tmp_path)
+    res = Runner([f[1], f[2]], CONFIG, out_root=tmp_path / "out", mode="daybook").run()
+    assert res.status == "FAIL" and status(res, "Day books with no entries") == "INFO"

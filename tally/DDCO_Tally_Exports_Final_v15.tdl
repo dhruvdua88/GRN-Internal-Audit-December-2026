@@ -1,12 +1,14 @@
 ;; =====================================================================
-;; DDCO TALLY EXPORTS - FINAL (one file)                                      (final v15)
+;; DDCO TALLY EXPORTS - FINAL (one file)                                    (final v15.1)
+;; v15.1 (Dec 2026): bills v7 - no repeated rows, Unallocated rows, opening at the books
+;;   start, Open bills fixed; Ledgers file + Closing/Opening Forex Text (cols 12-13).
 ;; Everything the TB Builder app reads from Tally, in ONE TDL:
 ;;   1. GRN booking fields (UDFs): Booking ID, Lead Pax, PAN, Started By, UDF Text 27519,
 ;;      UDF Date 27550, UDF Date 27574, UDF Date 27551 (meanings: see Part 1)
 ;;   2. DDCO Day Book CSV                       (Layout "v14")          - plain day book
 ;;      DDCO Day Book CSV + Booking details     (Layout "v14 booking2") - day book + booking fields
 ;;      DDCO Ledger Masters CSV                 (Layout "v14")          - ledger list with balances
-;;   3. DDCO Bills Outstanding CSV              (Layout "bills v6")     - Open bills / Bill history
+;;   3. DDCO Bills Outstanding CSV              (Layout "bills v7")     - Open bills / Bill history
 ;;                                                                        (+ booking fields) / Opening bills
 ;;   4. DDCO Export All - one screen: folder + tick boxes, writes all the files above in one go
 ;; All menu items are on Gateway of Tally. Export format: ASCII (Comma Delimited).
@@ -553,8 +555,12 @@
 ;; LEDGER MASTERS - one row per ledger, balances for the Alt+F2 period
 ;; Columns : 1 Ledger Name, 2 Parent Group, 3 Primary Group, 4 Currency,
 ;;           5 Bill-wise, 6 Opening at From, 7 Closing at To,
-;;           8 Opening, 9 Debits (-ve), 10 Credits, 11 Closing, 12 Ledger GUID
+;;           8 Opening, 9 Debits (-ve), 10 Credits, 11 Closing,
+;;           12 Closing Forex Text, 13 Opening Forex Text (v15.1), 14 Ledger GUID
 ;;           (6 = 8 and 7 = 11; both kept so older readers still work)
+;;           12/13: the balance in the ledger's own currency, e.g. "USD 8175.82" (no
+;;           symbol = base currency). Tally values a foreign ledger at its currency rate,
+;;           so base / forex gives the rate Tally used for cols 6-11. The GUID stays last.
 ;; All amounts signed: negative = Dr.  8 + 9 + 10 = 11 for every ledger.
 ;; Last row: CONTROL, Ledgers, n, From, date, To, date, Company, name, Layout, v14,
 ;;           Opening total, x, Debit total, x, Credit total, x, Closing total, x
@@ -586,6 +592,8 @@
     Compute : LPDr     : $DebitTotals
     Compute : LPCr     : $CreditTotals
     Compute : LPCl     : If $$IsEqual:$Parent:$$SysName:Primary Then $OpeningBalance + $DebitTotals + $CreditTotals Else $ClosingBalance
+    Compute : LFxCl    : $ClosingBalance
+    Compute : LFxOp    : $OpeningBalance
 
 ;; v13: no report-level Variable declaration (see note at the top)
 [Report: DDCOLedgerCSV]
@@ -608,7 +616,7 @@
 
 [Line: DDCOLedHdr]
     Fields : DDCOLH1, DDCOLH2, DDCOLH3, DDCOLH4, DDCOLH5, DDCOLH6
-    Fields : DDCOLH7, DDCOLH8, DDCOLH9, DDCOLH10, DDCOLH11, DDCOLH12
+    Fields : DDCOLH7, DDCOLH8, DDCOLH9, DDCOLH10, DDCOLH11, DDCOLH13, DDCOLH14, DDCOLH12
 
 [Field: DDCOLH1]
     Use    : DDCOHdrBase
@@ -658,9 +666,17 @@
     Use    : DDCOHdrBase
     Set as : "Ledger GUID"
 
+[Field: DDCOLH13]
+    Use    : DDCOHdrBase
+    Set as : "Closing Forex Text"
+
+[Field: DDCOLH14]
+    Use    : DDCOHdrBase
+    Set as : "Opening Forex Text"
+
 [Line: DDCOLedRow]
     Fields : DDCOLedName, DDCOLedParent, DDCOLedPrimary, DDCOLedCurr, DDCOLedBW, DDCOLedOp, DDCOLedCl
-    Fields : DDCOLedPOp, DDCOLedPDr, DDCOLedPCr, DDCOLedPCl, DDCOLedGUID
+    Fields : DDCOLedPOp, DDCOLedPDr, DDCOLedPCr, DDCOLedPCl, DDCOLedFxCl, DDCOLedFxOp, DDCOLedGUID
 
 [Field: DDCOLedName]
     Use    : DDCOStrBase
@@ -708,6 +724,18 @@
 [Field: DDCOLedPCl]
     Use    : DDCOAmtBase
     Set as : $LPCl
+
+[Field: DDCOLedFxCl]
+    Type   : Amount
+    Format : "NoComma, Forex"
+    Width  : 40
+    Set as : $LFxCl
+
+[Field: DDCOLedFxOp]
+    Type   : Amount
+    Format : "NoComma, Forex"
+    Width  : 40
+    Set as : $LFxOp
 
 [Field: DDCOLedGUID]
     Use    : DDCOStrBase
@@ -772,7 +800,18 @@
 ;; #####################################################################
 
 ;; =====================================================================
-;; DDCO Bills Outstanding CSV                                (bills v6)
+;; DDCO Bills Outstanding CSV                                (bills v7)
+;; v7 (Dec 2026) - so that Opening bills + Bill history = the ledger closing:
+;;     - Bill history for a group no longer repeats a voucher that has two or more
+;;       ledgers in scope (it came out once per ledger).
+;;     - Bill history has a row with Bill Type "Unallocated" for any part of a ledger
+;;       line in scope that is not set against a bill (on account, non-bill-wise ledger).
+;;     - Opening bills are read at the first day of the books whatever Alt+F2 says, with
+;;       one "Unallocated opening" row per ledger for opening not in bill-wise details.
+;;     - Open bills fixed (gave 0 rows).
+;;     Check: per ledger, Opening bills file + Bill history (From = first day of the
+;;     books) = Ledgers file Closing at To; in the ledger's own currency the Forex Text
+;;     columns tie, in base the difference is Tally's revaluation at the currency rate.
 ;; v6: Bill history column 21, UDF Date 27551.
 ;; v5: Bill history has 7 more columns (14-20): booking details from the GRN booking UDFs
 ;;     (declared in DDCO_GRN_UDF_v1.tdl - load that file first, else they are blank).
@@ -820,11 +859,12 @@
 ;;   For the full life of a bill set From = the first day of the books.
 ;;   Opening bills of a ledger (entered in the ledger master) have no voucher,
 ;;   so they appear in File 1 only.
-;;   A party line without bill allocations (ledger not bill-wise) gives no row.
+;;   A party line without bill allocations (ledger not bill-wise), or the part of a line
+;;   not allocated, gives one row with Bill Type "Unallocated" and a blank Bill Ref (v7).
 ;;   Col 13 repeats on every bill row of the same ledger line (sum col 10, not 13).
 ;;
 ;; Last row of both files: CONTROL, Rows, n, Total, x, Scope, name, From, date,
-;;   To, date, Company, name, Layout, bills v6
+;;   To, date, Company, name, Layout, bills v7
 ;;
 ;; FILE 3 - OPENING BILLS : every bill of the ledger(s) that has an opening amount
 ;;   (raised before the books start), whether still pending or settled since.
@@ -832,6 +872,9 @@
 ;;   details. Pending (col 8, 9) repeats the opening amount - it is NOT the
 ;;   pending balance; the bill report works that out from the bill history.
 ;;   CONTROL Total = sum of the Bill Opening amounts.
+;;   v7: read at the first day of the books (CONTROL From = To = that date), plus one row
+;;   per ledger with Bill Ref "Unallocated opening" for opening not in bill-wise details,
+;;   so the total = the ledgers' opening balance at the books start.
 ;;   Light for Tally: it only reads ledger masters.
 ;; Known limits: as in v14, ASCII export does not escape quotes or line breaks in
 ;;   narrations; anchor on the Voucher GUID when reading.
@@ -866,7 +909,7 @@
     70 :   EXPORT : DDCBOpenCSV
     72 : ELSE
     74 : IF     : ##DDCBWhich = "Opening bills"
-    76 :   EXPORT : DDCBOpBillsCSV
+    76 :   CALL   : DDCBOpAtStart : ""
     80 : ELSE
     90 :   IF     : DDCBScopeIsLedger
     100:     EXPORT : DDCBHistLedCSV
@@ -999,7 +1042,7 @@
 
 [Field: DDCBVer]
     Use    : DDCBStrBase
-    Set as : "bills v6"
+    Set as : "bills v7"
 
 ;; =====================================================================
 ;; FILE 1 - OPEN BILLS
@@ -1011,21 +1054,25 @@
     Fetch  : Name, Parent
     Filter : DDCBLedNameInScope
 
+;; v7: v3-v6 gave 0 rows. The ledgers are already in scope (DDCBLedsInScope), so the
+;;     second scope filter on the computed ledger is gone (a bill's $Parent can be blank,
+;;     which dropped every bill), and the ledger name comes from the loop itself.
+;;     Pending is tested on Tally's own field, not on a computed copy.
 [Collection: DDCBOpenBills]
     Type            : Bills
     Loop Collection : DDCBLedsInScope
     Child Of        : $$LoopCollObj:$Name
     Fetch   : Name, Parent, BillDate, OpeningBalance, ClosingBalance, BillCreditPeriod
-    Compute : DDCBLed  : $Parent
+    Compute : DDCBLed  : If $$IsEmpty:$Parent Then $$LoopCollObj:$Name Else $Parent
     Compute : BRef     : $Name
     Compute : BDate    : $BillDate
     Compute : BDue     : $BillCreditPeriod
     Compute : BOpen    : $OpeningBalance
     Compute : BPend    : $ClosingBalance
-    Filter  : DDCBLedInScope, DDCBBillPending
+    Filter  : DDCBBillPending
 
 [System: Formula]
-    DDCBBillPending : NOT $$IsEmpty:$BPend
+    DDCBBillPending : NOT $$IsEmpty:$ClosingBalance
 
 [Report: DDCBOpenCSV]
     Form  : DDCBOpenCSV
@@ -1153,24 +1200,100 @@
 
 ;; =====================================================================
 ;; FILE 2 - BILL HISTORY
-;; A group reads that group's vouchers only; a ledger reads that ledger's
-;; vouchers only, so Tally never walks the whole day book.
+;; v7: a group reads every voucher of the period ONCE (as the day book does) and keeps
+;;     those with a line on a ledger in scope. "Vouchers : Group" (v1-v6) returned a voucher
+;;     once per in-scope ledger on it, so a payment to two Hotelbeds ledgers came out twice.
+;;     A ledger still reads only that ledger's vouchers.
+;; v7: a ledger line in scope with no bill allocation (or only part allocated) gives one
+;;     row with Bill Type "Unallocated" for the amount not set against a bill, so the
+;;     history adds up to the ledger's movement.
 ;; =====================================================================
 [Collection: DDCBVchGrp]
-    Type       : Vouchers : Group
-    Child Of   : ##DDCBScope
-    Belongs To : Yes
+    Type       : Voucher
     Fetch      : Date, VoucherTypeName, VoucherNumber, Reference, Narration, GUID, IsCancelled, IsOptional
     Fetch      : AllLedgerEntries.LedgerName, AllLedgerEntries.Amount
     Fetch      : AllLedgerEntries.BillAllocations.Name, AllLedgerEntries.BillAllocations.BillType
     Fetch      : AllLedgerEntries.BillAllocations.Amount, AllLedgerEntries.BillAllocations.BillCreditPeriod
     Fetch      : DDUBookingID, DDULeadPax, DDUPAN, DDUStartedBy, DDUText27519, DDUDate27550, DDUDate27574, DDUDate27551
-    Filter     : DDCBIncludeVch
+    Filter     : DDCBIncludeVch, DDCBVchHasScope
 
+;; defined in full: "Use : DDCBVchGrp" would inherit its whole-day-book Type and filter
 [Collection: DDCBVchLed]
-    Use      : DDCBVchGrp
     Type     : Vouchers : Ledger
     Child Of : ##DDCBScope
+    Fetch    : Date, VoucherTypeName, VoucherNumber, Reference, Narration, GUID, IsCancelled, IsOptional
+    Fetch    : AllLedgerEntries.LedgerName, AllLedgerEntries.Amount
+    Fetch    : AllLedgerEntries.BillAllocations.Name, AllLedgerEntries.BillAllocations.BillType
+    Fetch    : AllLedgerEntries.BillAllocations.Amount, AllLedgerEntries.BillAllocations.BillCreditPeriod
+    Fetch    : DDUBookingID, DDULeadPax, DDUPAN, DDUStartedBy, DDUText27519, DDUDate27550, DDUDate27574, DDUDate27551
+    Filter   : DDCBIncludeVch
+
+[System: Formula]
+    ;; on a ledger line: the line's ledger is in scope
+    DDCBLineInScope : $$IsEqual:$LedgerName:##DDCBScope OR $$IsLedOfGrp:$LedgerName:##DDCBScope
+    ;; on a voucher: at least one line is in scope
+    DDCBVchHasScope : $$FilterCount:AllLedgerEntries:DDCBLineInScope > 0
+    ;; on a ledger line: part of the amount is not set against a bill
+    DDCBUnallocAmt  : $Amount - $$CollAmtTotal:BillAllocations:$Amount
+    DDCBHasUnalloc  : NOT $$IsEmpty:$BAmt
+
+;; Unallocated rows: walk the ledger lines only. $x = the ledger line, $..x = the voucher
+[Collection: DDCBUnGrp]
+    Source Collection : DDCBVchGrp
+    Walk    : AllLedgerEntries
+    Compute : VDate   : $..Date
+    Compute : VType   : $..VoucherTypeName
+    Compute : VNo     : $..VoucherNumber
+    Compute : VRef    : $..Reference
+    Compute : VNarr   : $..Narration
+    Compute : VGUID   : $..GUID
+    Compute : DDCBLed : $LedgerName
+    Compute : LAmt    : $Amount
+    Compute : BType   : "Unallocated"
+    Compute : BRef    : ""
+    Compute : BAmt    : @@DDCBUnallocAmt
+    Compute : BDue    : ""
+    Compute : UBid    : $..DDUBookingID
+    Compute : UPax    : $..DDULeadPax
+    Compute : UPAN    : $..DDUPAN
+    Compute : UBy     : $..DDUStartedBy
+    Compute : UT19    : $..DDUText27519
+    Compute : UD50    : $..DDUDate27550
+    Compute : UD74    : $..DDUDate27574
+    Compute : UD51    : $..DDUDate27551
+    Filter  : DDCBLedInScope, DDCBHasUnalloc
+
+[Collection: DDCBUnLed]
+    Source Collection : DDCBVchLed
+    Walk    : AllLedgerEntries
+    Compute : VDate   : $..Date
+    Compute : VType   : $..VoucherTypeName
+    Compute : VNo     : $..VoucherNumber
+    Compute : VRef    : $..Reference
+    Compute : VNarr   : $..Narration
+    Compute : VGUID   : $..GUID
+    Compute : DDCBLed : $LedgerName
+    Compute : LAmt    : $Amount
+    Compute : BType   : "Unallocated"
+    Compute : BRef    : ""
+    Compute : BAmt    : @@DDCBUnallocAmt
+    Compute : BDue    : ""
+    Compute : UBid    : $..DDUBookingID
+    Compute : UPax    : $..DDULeadPax
+    Compute : UPAN    : $..DDUPAN
+    Compute : UBy     : $..DDUStartedBy
+    Compute : UT19    : $..DDUText27519
+    Compute : UD50    : $..DDUDate27550
+    Compute : UD74    : $..DDUDate27574
+    Compute : UD51    : $..DDUDate27551
+    Filter  : DDCBLedInScope, DDCBHasUnalloc
+
+;; what the reports print: bill rows + Unallocated rows (union)
+[Collection: DDCBHistGrpAll]
+    Collection : DDCBHistGrp, DDCBUnGrp
+
+[Collection: DDCBHistLedAll]
+    Collection : DDCBHistLed, DDCBUnLed
 
 ;; nested walk: ledger line, then its bill allocations.
 ;; $..x = the ledger line, $...x = the voucher
@@ -1248,13 +1371,13 @@
 
 [Part: DDCBHistGrpCSV]
     Line   : DDCBHistRow, DDCBHistTrailer
-    Repeat : DDCBHistRow : DDCBHistGrp
+    Repeat : DDCBHistRow : DDCBHistGrpAll
     Scroll : Vertical
     Total  : DDCBHBAmt
 
 [Part: DDCBHistLedCSV]
     Line   : DDCBHistRow, DDCBHistTrailerL
-    Repeat : DDCBHistRow : DDCBHistLed
+    Repeat : DDCBHistRow : DDCBHistLedAll
     Scroll : Vertical
     Total  : DDCBHBAmt
 
@@ -1457,12 +1580,12 @@
 [Field: DDCBHRows]
     Type   : Number
     Width  : 12
-    Set as : $$NumItems:DDCBHistGrp
+    Set as : $$NumItems:DDCBHistGrpAll
 
 [Field: DDCBHRowsL]
     Type   : Number
     Width  : 12
-    Set as : $$NumItems:DDCBHistLed
+    Set as : $$NumItems:DDCBHistLedAll
 
 [Field: DDCBHTot]
     Use    : DDCBAmtBase
@@ -1493,6 +1616,43 @@
 
 [System: Formula]
     DDCBBillHasOpening : NOT $$IsEmpty:$BOpen
+    DDCBBooksFrom      : $BooksFrom:Company:##SVCurrentCompany
+
+;; v7: one row per ledger for the part of its opening balance (at the books start) that
+;;     is not in opening bills (on account, or bill-wise details never entered).
+;;     Opening bills + these rows = the ledgers' opening at the books start.
+[Collection: DDCBOpUn]
+    Type    : Ledger
+    Fetch   : Name, Parent, OpeningBalance, BillAllocations.OpeningBalance
+    Compute : DDCBLed : $Name
+    Compute : BRef    : "Unallocated opening"
+    Compute : BDate   : ""
+    Compute : BDue    : ""
+    Compute : BOpen   : $OpeningBalance - $$CollAmtTotal:BillAllocations:$OpeningBalance
+    Compute : BPend   : $OpeningBalance - $$CollAmtTotal:BillAllocations:$OpeningBalance
+    Filter  : DDCBLedNameInScope, DDCBBillHasOpening
+
+[Collection: DDCBOpBillsAll]
+    Collection : DDCBOpBills, DDCBOpUn
+
+;; v7: the opening file is always read at the books start (From = To = first day of the
+;;     books), whatever Alt+F2 says: the From/To in its CONTROL row show the date used.
+;;     The local SVFromDate/SVToDate change nothing outside this function.
+[Function: DDCBOpAtStart]
+    Parameter : pFile   : String
+    Variable  : SVFromDate      : Date
+    Variable  : SVToDate        : Date
+    Variable  : SVExportFormat  : String
+    Variable  : SVPrintFileName : String
+    00 : SET    : SVFromDate     : @@DDCBBooksFrom
+    02 : SET    : SVToDate       : @@DDCBBooksFrom
+    04 : SET    : SVExportFormat : $$SysName:ASCII
+    10 : IF     : $$IsEmpty:##pFile
+    12 :   EXPORT : DDCBOpBillsCSV
+    14 : ELSE
+    16 :   SET  : SVPrintFileName : ##pFile
+    18 :   EXPORT : DDCBOpBillsCSV : TRUE
+    20 : END IF
 
 [Report: DDCBOpBillsCSV]
     Form  : DDCBOpBillsCSV
@@ -1505,7 +1665,7 @@
 
 [Part: DDCBOpBillsCSV]
     Line   : DDCBOpenRow, DDCBOpBillsTrailer
-    Repeat : DDCBOpenRow : DDCBOpBills
+    Repeat : DDCBOpenRow : DDCBOpBillsAll
     Scroll : Vertical
     Total  : DDCBOOpen
 
@@ -1516,7 +1676,7 @@
 [Field: DDCBOpRows]
     Type   : Number
     Width  : 12
-    Set as : $$NumItems:DDCBOpBills
+    Set as : $$NumItems:DDCBOpBillsAll
 
 [Field: DDCBOpTot]
     Use    : DDCBAmtBase
@@ -1640,8 +1800,7 @@
     32 :   END IF
     34 : END IF
     40 : IF     : ##DDCOXOpening
-    42 :   SET  : SVPrintFileName : ##pSide + " opening bills" + @@DDCOXSfx
-    44 :   EXPORT : DDCBOpBillsCSV : TRUE
+    42 :   CALL : DDCBOpAtStart : ##pSide + " opening bills" + @@DDCOXSfx
     46 : END IF
 
 [Report: DDCOXAsk]

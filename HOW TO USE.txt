@@ -22,6 +22,18 @@ TALLY TB BUILDER - how to use
                        Last report (optional): choose last month's IA report, with the management
                        responses filled in. Each response is copied to the same item in the new
                        report; items still open that no longer appear go to "Carried forward".
+   - OUTSTANDING      : supplier (or customer) outstanding statement for internal audit.
+                        In Tally (Fast TDL) run "DDCO Export All (fast)" with Creditors (or Debtors)
+                        bills ticked: Bill history (From = first day of the books), Opening bills and
+                        Open bills, all to the same To date. Drag the files or their folder in.
+                        Books reconciliation (optional): also drag in the "TB Output - ..." folder (its
+                        ledger.parquet) for the same To date. Without it you get the statement only.
+                        Press "Build Outstanding Statement". The workbook:
+                          Summary, Reconciliation (bills to books per ledger: line J "Difference
+                          unexplained" must be nil), Party Ageing, Open Bills (bill currency and INR side
+                          by side, Tally's own pending, red-flag column), Red Flags, Schedule III Ageing
+                          (by bill date - the export has no due dates; MSME status is not in Tally's
+                          files), Bill Differences, Payments, Paid / All / Other bills.
 
    Working through the IA report with management (meeting of 04-Dec-2026):
    - Every finding sheet (F01 ...) has columns to fill in: Classification (Genuine issue / Valid
@@ -52,13 +64,30 @@ TALLY TB BUILDER - how to use
 
 Exporting from Tally (once per company)
 ---------------------------------------
-- Load ONE TDL: "tally\DDCO_Tally_Exports_Final_v15.tdl" (F1 Help > TDL & Add-On > F4 Manage Local TDLs),
-  then close and reopen Tally. It has every export: Day Book, Day Book + Booking details, Ledger Masters
-  and Bills Outstanding. Remove the older separate TDLs (tally\older) from Tally's list first.
+- Load ONE TDL (F1 Help > TDL & Add-On > F4 Manage Local TDLs), then close and reopen Tally:
+    "tally\DDCO_Tally_Exports_Fast_v16.tdl"   - the one to load. Same exports and same files, lighter for
+                                                 Tally on a big company. Its menu items end in "(fast)".
+    "tally\DDCO_Tally_Exports_Final_v15.tdl"  - the fallback, if the fast file gives trouble.
+  NEVER load both: they define the same things and Tally reports "already defined". To switch, take one
+  off the F4 list, add the other, accept, close Tally and open it again.
+  Each has every export: Day Book, Day Book + Booking details, Ledger Masters and Bills Outstanding.
+  Remove the older separate TDLs (tally\older) from Tally's list first.
 - Gateway of Tally > Alt+F2 > set From AND To dates.
-- Quickest: "DDCO Export All" - one screen (folder + tick boxes) writes the day book with booking details,
-  the ledger list and the debtors / creditors bills files in one go, always ASCII. Then drop that whole
-  folder on the app: the bills files are recognised and left aside. Or run the single exports below.
+- Quickest: "DDCO Export All (fast)" - one screen (folder + tick boxes) writes the day book with booking
+  details, the ledger list and the debtors / creditors bills files in one go, always ASCII. Then drop that
+  whole folder on the app: the bills files are recognised and left aside. Or run the single exports below.
+  In the fast TDL:
+  - Folder: type the full path of any folder (for example D:\Tally exports\Aman). The files go there, not
+    into Tally's own export folder, and a file of the same name is overwritten. At the end Tally says how
+    many files it wrote; if it lists files as "NOT found there", tell Dhruv.
+  - One file per month = Yes (the default): the day book and the bill history are written one file per
+    calendar month, so Tally holds one month at a time. Use it for a long period (a year or more).
+    Drop ALL the monthly day book files on the app together with the ledger list: the app joins them,
+    checks that no voucher is in two files and warns if a month is missing. A month with no vouchers
+    gives a file with only Tally's control line; the app sets it aside.
+    The ledger list, open bills and opening bills are always one file each.
+  - History by ledger (fast) = Yes (the default): the bill history of a group is read ledger by ledger
+    instead of from the whole day book. If that file comes out empty or does not tie, set it to No.
 - Run "DDCO Day Book CSV" and "DDCO Ledger Masters CSV", format ASCII (Comma Delimited).
 - For a trial balance, the ledger list must cover the same period as the day books
   (e.g. From 1-Apr To 30-Sep). Then every ledger's closing is checked against Tally.
@@ -69,6 +98,40 @@ Exporting from Tally (once per company)
   are still read. If no line carries a Booking ID the app warns: usually Tally was not restarted after
   loading the final TDL.
   Plain and booking day books can be mixed in one run; all checks work as before.
+
+
+Fast TDL - first test (Dec 2026; the fast file has not been run in Tally yet - do these in order)
+------------------------------------------------------------------------------------------------
+Stop at the first step that fails and note what Tally showed.
+ 0. F4 Manage Local TDLs: remove DDCO_Tally_Exports_Final_v15.tdl, add DDCO_Tally_Exports_Fast_v16.tdl,
+    accept, close Tally, open it. Gateway of Tally must show five items ending in "(fast)" and no error
+    box while the company loads.
+ 1. Alt+F2: 1-Aug-26 to 5-Aug-26 (the period already exported with v15, to compare).
+    "DDCO Ledger Masters CSV (fast)" > export to a folder > the file must equal the v15 one.
+ 2. "DDCO Export All (fast)": Folder = a NEW empty folder that is not the Tally folder, typed in full.
+    Tick only Ledger list. One file per month = No. Accept, Yes.
+    Pass: the message says "1 file(s) written to <your folder>" and the file is in that folder.
+    This is the test of the folder fix. Run it a second time: it must overwrite without asking.
+ 3. Same screen, tick only Day book, One file per month = No. Pass: "Day book booking 1-Aug-26 to
+    5-Aug-26.txt" with 21,520 lines (drop it on the Day Book Export tab; all checks green).
+ 4. Same, Creditors bills only, scope Hotelbeds, all three bills files, History by ledger = Yes.
+    Pass: bill history has rows (v15 had 127 for this period; the fast file has no repeated rows, so it
+    may have slightly fewer, plus "Unallocated" rows); open bills is no longer 0 rows; the opening bills
+    file is named "... 1-Apr-25 to 1-Apr-25.txt".
+    Then set History by ledger = No and run again into another folder: the two bill history files must
+    have the same CONTROL line (Rows and Total). If they differ, use No and tell Dhruv.
+ 5. Alt+F2: 1-Jun-26 to 5-Aug-26. Export All, Day book only, One file per month = Yes.
+    Pass: three files (1-Jun to 30-Jun, 1-Jul to 31-Jul, 1-Aug to 5-Aug), each CONTROL line with its own
+    From/To; drop the three on the Day Book Export tab: "Day book periods do not overlap" green and no
+    "No gap between day books" line. If every file holds the whole period, tell Dhruv (the month loop did
+    not take) and use One file per month = No.
+ 6. Only then the full period (1-Apr-25 to 5-Aug-26), everything ticked, One file per month = Yes.
+    Watch Tally's memory in Task Manager during the first two months; Esc stops an export.
+ 7. Bills statement from monthly files:
+      python bills_report\bills2xl.py "<folder with the files>" hist.xlsx      (or name the files one by one)
+    reads every "... bill history ....txt" of the folder as one history; then billreport.py as before.
+    A folder must hold ONE side only (Creditors or Debtors): keep the two sides in separate folders, or
+    name the files.
 
 
 For the administrator
