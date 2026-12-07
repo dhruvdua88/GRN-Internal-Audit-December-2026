@@ -20,6 +20,8 @@ ap.add_argument('--open', default=None, help='TDL "Open bills" export for the sa
 ap.add_argument('--ledgers', default=None, help='TDL "Ledgers" export (DDCO Ledger Masters CSV) with the same To date')
 ap.add_argument('--ledger-parquet', default=None, help='ledger.parquet of a TB Output folder (TB Builder) for the same '
                 'period: the books balance per ledger, used instead of --ledgers')
+ap.add_argument('--booking-formats', default=None, help='narration layouts for booking id / guest / check-in / '
+                'check-out (default: booking_formats.yaml next to this script)')
 ap.add_argument('--json', default=None, help='also write the key results to this JSON file (for the app)')
 ap.add_argument('--ledger-to', default=None, help='To date of --ledger-parquet (e.g. 2026-08-05); taken from the '
                 'TB Output folder name when not given')
@@ -251,6 +253,25 @@ if A.open:
         n_tally_diff = int((b['Check vs Tally'] != 'Agrees').sum())
         tally_cols = ['Tally Pending', 'Tally Pending Base', 'Check vs Tally']
 
+# ---- booking details per bill (booking id, guest, check-in / check-out) from the voucher that raised it ----
+# layouts of the narration: booking_formats.yaml (booking_details.py); payments are never read (bank text)
+import booking_details as _bd
+_rz = d[(d.What == 'Raised') & ~d['Voucher Type'].isin(['Opening bill', 'Opening balance'])] \
+    .sort_values('Voucher Date').drop_duplicates('Ref')
+_bk_ = _bd.details(_rz, _bd.load(Path(A.booking_formats)) if A.booking_formats else None) if len(_rz) else \
+    pd.DataFrame(columns=_bd.COLS)
+_key = b.Party + '|' + b['Bill No'].astype(str)
+for c in _bd.COLS:
+    b[c] = _key.map(_bk_[c]) if len(_bk_) else np.nan
+for c in ('Booking ID', 'Guest', 'Supplier Ref', 'Invoice No', 'Stay read from'):
+    b[c] = b[c].fillna('')
+b['Check-in'] = pd.to_datetime(b['Check-in']); b['Check-out'] = pd.to_datetime(b['Check-out'])
+dco = f'Days since check-out (as on {asof:%d-%b-%Y})'
+b[dco] = np.where(openm & b['Check-out'].notna(), (asof - b['Check-out']).dt.days, np.nan)
+b['Paid Days after Check-out'] = np.where(b.Status == 'Paid in full', (b['Last Paid On'] - b['Check-out']).dt.days, np.nan)
+_inp = b['Raised On'].notna() & ~b['Raised By'].eq('Opening bill')
+n_stay, n_raised = int((b['Check-in'].notna() & _inp).sum()), int(_inp.sum())
+
 # ---- red flags per bill (internal audit): each rule adds its name to the bill's Flags ----
 FLAG_RULES = {
     'Opposite balance': 'Advance / overpaid: the bill is owed the other way (debit in a creditor, credit in a debtor)',
@@ -263,6 +284,9 @@ FLAG_RULES = {
     'Dated after To date': 'Bill date after the To date of the report',
     'Paid before bill date': 'First payment dated before the bill was raised',
     'Differs from Tally': "Our outstanding differs from Tally's own pending amount for the bill",
+    'Stay after To date': 'Check-in after the To date: the bill is for a stay not yet taken (cut-off - expense / '
+                          'revenue of a later period, or an advance booking)',
+    'Open after check-out over 90 days': 'Still open more than 90 days after the guest checked out',
 }
 _fl = {k: pd.Series(False, index=b.index) for k in FLAG_RULES}
 _has = b.Outstanding.abs() >= 0.01
@@ -290,12 +314,16 @@ _fl['Dated after To date'] = b['Raised On'] > asof
 _fl['Paid before bill date'] = b['First Paid On'] < b['Raised On']
 if tally_cols:
     _fl['Differs from Tally'] = b['Check vs Tally'] != 'Agrees'
+_fl['Stay after To date'] = b['Check-in'] > asof
+_fl['Open after check-out over 90 days'] = pd.Series(b[dco] > 90, index=b.index)
 b['Flags'] = pd.DataFrame(_fl).apply(lambda r: '; '.join(k for k, v in r.items() if v), axis=1)
 
-cols = ['Party', 'Bill No', 'Status', 'Currency', 'Raised On', 'Bill Amount', 'Bill Amount Base', 'Paid Amount',
+cols = ['Party', 'Bill No', 'Status', 'Currency', 'Raised On', 'Booking ID', 'Guest', 'Check-in', 'Check-out', 'Nights',
+        'Bill Amount', 'Bill Amount Base', 'Paid Amount',
         'Paid Amount Base', 'Debit/Credit Notes',
         'Other Adjustments', 'Outstanding', 'Outstanding Base'] + tally_cols + ['First Paid On', 'Last Paid On', 'No of Payments',
-        'Days to Pay', 'Payment Speed', dopen, 'Age Band', 'Flags', 'Raised By', 'Paid By', 'Last Activity', 'Narration']
+        'Days to Pay', 'Paid Days after Check-out', 'Payment Speed', dopen, dco, 'Age Band', 'Flags', 'Raised By', 'Paid By',
+        'Last Activity', 'Supplier Ref', 'Invoice No', 'Stay read from', 'Narration']
 b = b[cols].sort_values(['Party', 'Raised On', 'Bill No'])
 
 open_b = b[openm.reindex(b.index)].sort_values(dopen, ascending=False)
@@ -601,6 +629,7 @@ for rule in FLAG_RULES:
     for i in _fdf.index[_fdf[rule]]:
         x = b.loc[i]
         F.append({'Check': rule, 'Party': x.Party, 'Bill No': x['Bill No'], 'Currency': x.Currency, 'Raised On': x['Raised On'],
+                  'Booking ID': x['Booking ID'], 'Check-in': x['Check-in'], 'Check-out': x['Check-out'],
                   'Bill Amount': x['Bill Amount'], 'Outstanding': x.Outstanding, 'Outstanding Base': x['Outstanding Base'],
                   'Days Open': (asof - x['Raised On']).days if pd.notna(x['Raised On']) else np.nan,
                   'Status': x.Status, 'Rule': FLAG_RULES[rule]})
@@ -614,7 +643,8 @@ if len(page):
         if v < -0.01:
             F.append({'Check': 'Party balance opposite', 'Party': pt, 'Outstanding Base': round(v, 2),
                       'Rule': 'The party as a whole is owed the other way (debit balance in a creditor / credit in a debtor)'})
-flags = pd.DataFrame(F, columns=['Check', 'Party', 'Bill No', 'Currency', 'Raised On', 'Bill Amount', 'Outstanding',
+flags = pd.DataFrame(F, columns=['Check', 'Party', 'Bill No', 'Currency', 'Raised On', 'Booking ID', 'Check-in', 'Check-out',
+                                 'Bill Amount', 'Outstanding',
                                  'Outstanding Base', 'Days Open', 'Status', 'Rule'])
 
 add('INTERNAL AUDIT')
@@ -630,6 +660,9 @@ for rule in list(FLAG_RULES) + ['Concentration', 'Party balance opposite']:
     n_ = int((flags.Check == rule).sum())
     if n_:
         add('   Red flag: ' + rule, f'{n_:,}', FLAG_RULES.get(rule, ''))
+add('Booking details', f'{n_stay:,} of {n_raised:,} bills raised in the period have a check-in date',
+    'Booking ID, guest, check-in and check-out are read from the narration of the voucher that raised the bill '
+    '(layouts in bills_report/booking_formats.yaml; column "Stay read from" says which). Opening bills have no voucher, so none.')
 add('Ageing', 'By bill date (Tally bills carry no due date in this export)', 'Schedule III ageing uses the same dates; MSME status is not in the files')
 add('')
 
@@ -684,6 +717,7 @@ with pd.ExcelWriter(out, engine='xlsxwriter', datetime_format='dd-mmm-yyyy', dat
             if c == 'Narration': w = 70
             if c in ('Ledger', 'Row', 'Check', 'Result'): w = 32
             if c in ('Rule', 'Flags'): w = 60
+            if c in ('Guest', 'Stay read from'): w = 26
             if name == 'Reconciliation' and c[:2] in ('A.', 'B.', 'C.', 'D.', 'F.', 'G.', 'H.', 'I.', 'J.'): w = 20
             ws.set_column(i, i, w, fm)
         if name == 'Reconciliation':

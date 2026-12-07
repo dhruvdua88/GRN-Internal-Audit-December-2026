@@ -1,0 +1,38 @@
+# Booking details read from the narration of the voucher that raised a bill (Tally keeps check-in and
+# check-out in the narration, not in fields). Used by billreport.py (booking_details.py).
+#
+# formats: tried in order; the first whose pattern matches the narration is used. A pattern is a Python
+#   regular expression with named groups; the names used are
+#     invoice, guest, check_in, check_out, supplier_ref, booking_id
+#   (any may be left out). {DATE} stands for any date written as 12 Mar 26, 12-Mar-26, 12-MAR-2026,
+#   12/03/2026 or 12/Mar/26. Matching ignores upper / lower case.
+# To add a supplier's layout: copy a line from a narration, write the pattern, add it ABOVE "generic".
+#
+# fields: Tally voucher fields (bill history columns) that win over the narration when filled.
+# placeholder_before: dates before this are fill-ins ("01 Jan 00"), read as blank.
+# max_years_from_bill: a check-in further than this from the bill date is taken as a misread, left blank.
+
+formats:
+  - name: comma - invoice, guest, check-in, check-out, supplier ref, booking id
+    example: "SKT/63702,SHIVSEHGAL,12 Mar 26,13 Mar 26,270-2873264,BID-4943908 0001"
+    pattern: '^\s*(?P<invoice>[^,]*),(?P<guest>[^,]*),\s*(?P<check_in>{DATE})\s*,\s*(?P<check_out>{DATE})?\s*,(?P<supplier_ref>[^,]*),\s*(?P<booking_id>[^,\s]+)'
+
+  - name: spaced - invoice, purchase no, guest, check-in, check-out, source, booking id, supplier ref
+    example: "2526IND/85 PUR/2526/IND/83 INR agent Mr.pawandeep singh 13-JUL-2026 14-JUL-2026 hotelbeds GRN-2510-10186 148-5821219"
+    pattern: '^\s*(?P<invoice>\S+)\s+\S+\s+(?P<guest>.+?)\s+(?P<check_in>{DATE})\s+(?P<check_out>{DATE})\s+\S+\s+(?P<booking_id>\S+)\s+(?P<supplier_ref>\S+)\s*$'
+
+  - name: generic - first two dates in the narration
+    pattern: '(?P<check_in>{DATE}).*?(?P<check_out>{DATE})'
+
+  - name: generic - one date in the narration (check-in only)
+    pattern: '(?P<check_in>{DATE})'
+
+fields:
+  booking_id: Booking ID
+  guest: ""            # e.g. "Lead Pax" where it holds the guest's name (here it says PURCHASE GRN ONLINE)
+  check_in: ""         # e.g. "UDF Date 27550" once the booking add-on fills it
+  check_out: ""
+
+placeholder_before: 2001-01-01
+max_years_from_bill: 3
+max_nights: 60        # a longer stay is taken as a misread check-out (left blank)

@@ -82,3 +82,25 @@ New options:
 - `--json` writes the key results for the app.
 
 The app's **Outstanding** tab (`outstanding_report.py`) runs `bills2xl.py` and `billreport.py` on the dropped files.
+
+## Booking details per bill: check-in / check-out (Dec 2026)
+
+Every bill gets these columns from the narration of the voucher that raised it (`booking_details.py`):
+- Booking ID, Guest, Check-in, Check-out, Nights, Supplier Ref, Invoice No;
+- Stay read from: which layout matched.
+
+How it reads them:
+- Payments are never read, and opening bills have no voucher.
+- The narration layouts are in **`booking_formats.yaml`**. They are tried in order and the first match wins. To add a supplier's layout, write a regex with named groups, using `{DATE}` for any date.
+- Tally fields named under `fields:` (e.g. `Booking ID`) win over the narration.
+- Fill-in dates such as "01 Jan 00", a check-out before check-in, a stay over 60 nights, or a date years away from the bill are left blank.
+
+Derived columns:
+- Days since check-out, on open bills;
+- Paid Days after Check-out, on paid bills.
+
+Red flags:
+- **Stay after To date**: cut-off, a bill for a stay not yet taken.
+- **Open after check-out over 90 days**.
+
+Hotelbeds 1-Apr-25 to 5-Aug-26: check-in read on 99.7% of bills, check-out on 95-98%. The rest have "01 Jan 00" or no date.

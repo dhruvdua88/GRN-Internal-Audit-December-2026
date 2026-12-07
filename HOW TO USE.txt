@@ -34,6 +34,9 @@ TALLY TB BUILDER - how to use
                           by side, Tally's own pending, red-flag column), Red Flags, Schedule III Ageing
                           (by bill date - the export has no due dates; MSME status is not in Tally's
                           files), Bill Differences, Payments, Paid / All / Other bills.
+                        Every bill also shows Booking ID, Guest, Check-in, Check-out and Nights, read
+                        from the narration of the purchase voucher (layouts: bills_reportooking_formats.yaml
+                        - add a supplier's narration layout there if its dates are not picked up).
 
    Working through the IA report with management (meeting of 04-Dec-2026):
    - Every finding sheet (F01 ...) has columns to fill in: Classification (Genuine issue / Valid
