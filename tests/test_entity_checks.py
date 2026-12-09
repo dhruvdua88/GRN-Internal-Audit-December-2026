@@ -9,6 +9,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
+import openpyxl
 import pandas as pd
 import pytest
 
@@ -171,6 +172,15 @@ def test_aman_changes_from_grn_remarks_08_dec_2026(tmp_path, monkeypatch):
     assert list(t.vno) == ["COGNI"] and t.iloc[0].amount == 65862.0
     assert "No reverse-charge entry for this payee in the file after the bill (entries up to 01-10-2026)" in t.iloc[0].detail
     assert "Paid on 01-10-2026, so the tax falls due in the return for Oct-2026." in t.iloc[0].detail
+    # the report itself: the knock-off list is information, so it is not a top finding, and the large-journal count leaves knock-offs out
+    wb = openpyxl.load_workbook(res.excel)
+    top = [[c for c in row] for row in wb["Top findings"].iter_rows(values_only=True)]
+    below = next(i for i, row in enumerate(top) if row[0] and str(row[0]).startswith("4. Looked at and below"))
+    at = [i for i, row in enumerate(top) if "Knock-off journals" in row]
+    assert at and all(i > below for i in at), "the knock-off list is not ranked among the top findings"
+    assert top[at[0]][5] == "n/a (information)"
+    f11 = [n for n in wb.sheetnames if "Large journals" in n][0]
+    assert str(wb[f11].cell(3, 3).value).startswith("In the period 2 manual journals"), wb[f11].cell(3, 3).value
 
 
 def test_same_day_book_as_dmcc_gets_the_common_checks(tmp_path, monkeypatch):

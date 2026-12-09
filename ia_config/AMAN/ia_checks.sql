@@ -14,6 +14,9 @@
 create or replace temp table aman_knockoff as
 select guid from v_lines where vclass='JOURNAL' group by guid having count(distinct ledger)=1 and abs(sum(amount)) < 0.01;
 
+-- The count of large journals in the report text ("N manual journals of ... or more") leaves these out too.
+create or replace temp table jv_not_reviewed as select guid from aman_knockoff;
+
 -- An exchange-difference journal: one party ledger against the exchange gain or loss ledger and nothing else. GRN treats
 -- these as system-made. A journal that also moves an amount from one party to another is not one of these.
 create or replace temp table aman_fx_settlement as

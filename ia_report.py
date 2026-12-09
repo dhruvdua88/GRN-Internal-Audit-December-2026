@@ -290,6 +290,8 @@ class IARunner:
         self._build_tables()
         view_sql, checks = load_checks(self.cfg_dir, self.res.entity)
         con.execute(view_sql)
+        # journals a company's own check set leaves out of the large-journal review (Aman: reference knock-offs); empty otherwise
+        con.execute("create temp table if not exists jv_not_reviewed (guid varchar)")
         self._gate_groups()
         out = self._out_dir()
         name = re.sub(r'[\\/:*?"<>|]', "-", f"{self.res.company} IA Report {fmt_d(self.res.period_from)} to {fmt_d(self.res.period_to)}.xlsx")
@@ -804,7 +806,8 @@ class Report:
               max(case when cls in ('REVENUE','OTHER_DIRECT_INCOME','SUPPLIER_COST','DIRECT_COST','OVERHEAD','OTHER_INCOME','FX')
                        and day(vdate) >= day(last_day(vdate))-2 then 1 else 0 end) pe from v_lines where vclass='JOURNAL' group by guid)
             select count(*), count(*) filter (where nn=1 or pe=1 or round(dr,2)=round(dr/(t.journal_min/10))*(t.journal_min/10))
-            from j cross join thr t where dr >= t.journal_min and guid not in (select guid from staff_voucher)""").fetchone()
+            from j cross join thr t where dr >= t.journal_min and guid not in (select guid from staff_voucher)
+              and guid not in (select guid from jv_not_reviewed)""").fetchone()
         fill = {"period": self.period, "journal_min": m(t["journal_min"]), "journal_tenth": m(float(t["journal_min"]) / 10),
                 "roundoff_max": m(t["roundoff_max"]), "rate_tol": f"{float(t['rate_tol_pct']):g}", "min_entry": m(1),
                 "high_margin": f"{float(t['high_margin_pct']):g}", "roundoff_list_min": m(t["roundoff_list_min"]),
@@ -1151,6 +1154,8 @@ class Report:
         v = self._value(c)
         if c.t("amount_basis") == "balance":
             return round(v, 2), "n/a (balance)"
+        if c.t("amount_basis") == "information":      # a list for information: entries that move no balance are not set against the margin
+            return round(v, 2), "n/a (information)"
         return round(v, 2), ((v / abs(self.margin)) if self.margin else None)
 
     def _no_money(self, c):
@@ -1159,8 +1164,8 @@ class Report:
 
     def _main(self):
         """High always; Medium lists with no amounts (they cannot be measured against the floor); the rest by size."""
-        return [c for c in self.found if c.t("priority") == "High" or self._value(c) >= self.floor
-                or (c.t("priority") == "Medium" and self._no_money(c))]
+        return [c for c in self.found if c.t("amount_basis") != "information" and (     # an information list is never a top finding
+                c.t("priority") == "High" or self._value(c) >= self.floor or (c.t("priority") == "Medium" and self._no_money(c)))]
 
     def _top(self, w):
         put(w, 1, 1, f"{self.name} - Internal audit - {self.period} - Top findings", font=T1)
