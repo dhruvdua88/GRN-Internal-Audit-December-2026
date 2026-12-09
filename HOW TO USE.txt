@@ -145,6 +145,9 @@ For the administrator
   Teaching guide ("Understand each check"): ia_config\check_guide.json - every check with a query needs an entry.
   A new check goes at the END of checks.csv, so the finding numbers (F01, F02 ...) of the others never change.
   In checks.csv, amount_basis = balance marks a check whose amount is a closing balance, not an amount of the period.
+  Company-specific checks: ia_config\AMAN, ia_config\DMCC, ia_config\INC (the folder name is the company's audit code).
+  A check in a company folder with the same ID replaces the common check for that company only; a new ID is added for it.
+  The common files above stay as the base for all three. Each folder has a README that lists what differs.
 - Command line: .venv\Scripts\python ia_report.py "<TB Output folder>" [--month Sep-2026] [--prev "<last IA report>.xlsx"]
 - Tests: .venv\Scripts\python -m pytest -q
 - Repair: delete the .venv folder and double-click the .bat again.

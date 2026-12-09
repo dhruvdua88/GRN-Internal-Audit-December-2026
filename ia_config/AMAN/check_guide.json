@@ -1,0 +1,40 @@
+{
+ "_about": "Aman's own guides. An entry here replaces or adds to ia_config/check_guide.json for Aman only.",
+ "JV5": {
+  "puzzle": "A journal debits Golden Wings Tours ₹10,00,014 and credits Golden Wings Tours ₹10,00,014. Nothing has moved. Why would anyone pass it?",
+  "ladder": [
+   [
+    "What does the party's balance look like before and after this journal?",
+    "The same. The debit and the credit are on one ledger and cancel out."
+   ],
+   [
+    "Then what did change?",
+    "The bill references inside the ledger. The journal tells Tally that a credit lying on account should be set against a particular invoice."
+   ],
+   [
+    "Why does that matter to anyone?",
+    "The ageing report is built from those references. A knock-off decides which invoices show as paid and which as overdue."
+   ]
+  ],
+  "rule": "A journal whose every line is on one ledger and which nets to nil is a knock-off; they are counted party by party.",
+  "example": [
+   "In September a party has three such journals totalling ₹18,00,000, two with no narration.",
+   "Is any of that money at risk?",
+   "No balance moved. The question is only whether the right invoices were marked as paid, which the ageing report answers."
+  ],
+  "innocent": [
+   "Could all of these be fine?",
+   "Yes. Setting receipts against invoices is routine work. This list is for information and for a monthly scan against the ageing."
+  ],
+  "quiz": [
+   [
+    "A journal debits Agent A and credits Agent B for the same amount. Is it a knock-off?",
+    "No. Two ledgers are involved, so balances move. It stays in the ordinary journal checks."
+   ],
+   [
+    "Does a knock-off journal need approval at GRN?",
+    "No, GRN has said it does not. A second person should still scan the largest ones against the ageing once a month."
+   ]
+  ]
+ }
+}

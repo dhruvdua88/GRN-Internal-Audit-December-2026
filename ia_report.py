@@ -128,16 +128,39 @@ class CheckDef:
         return "" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v)
 
 
-def load_checks(cfg: Path = CFG) -> tuple[str, list[CheckDef]]:
-    text = (cfg / "ia_checks.sql").read_text(encoding="utf-8")
-    cat = pd.read_csv(cfg / "checks.csv", dtype=str).fillna("").set_index("check_id")
+def _split_checks(text: str) -> tuple[str, dict]:
     head, *blocks = re.split(r"^--\s*@check\s+", text, flags=re.M)
-    view_sql = head.split("-- @view", 1)[-1]
     defs = {}
     for b in blocks:
         first, body = b.split("\n", 1)
         cid, applies, title = [x.strip() for x in first.split("|", 2)]
         defs[cid] = CheckDef(cid, applies.replace(" ", ""), title, body.strip().rstrip(";"))
+    return (head.split("-- @view", 1)[1] if "-- @view" in head else ""), defs
+
+
+def entity_dir(cfg: Path, entity: str | None) -> Path | None:
+    """The company's own check folder (ia_config/AMAN, ia_config/DMCC, ia_config/INC), when it exists."""
+    d = cfg / entity.upper() if entity else None
+    return d if d and d.is_dir() else None
+
+
+def load_checks(cfg: Path = CFG, entity: str | None = None) -> tuple[str, list[CheckDef]]:
+    """The common check set, then the company's own on top (ia_config/<ENTITY>/): a check with the same ID replaces the common
+    one for that company only, a new ID is added after the common checks. Without a company folder the common set runs as it is."""
+    view_sql, defs = _split_checks((cfg / "ia_checks.sql").read_text(encoding="utf-8"))
+    cat = pd.read_csv(cfg / "checks.csv", dtype=str).fillna("").set_index("check_id")
+    own = entity_dir(cfg, entity)
+    changed: set[str] = set()
+    if own and (own / "ia_checks.sql").exists():
+        v2, d2 = _split_checks((own / "ia_checks.sql").read_text(encoding="utf-8"))
+        view_sql += "\n" + v2
+        defs.update(d2)
+        changed |= set(d2)
+    if own and (own / "checks.csv").exists():
+        c2 = pd.read_csv(own / "checks.csv", dtype=str).fillna("").set_index("check_id").reindex(columns=cat.columns).fillna("")
+        order = list(cat.index) + [i for i in c2.index if i not in cat.index]      # a replaced check keeps its place and its F number
+        cat = pd.concat([cat.drop(index=c2.index.intersection(cat.index)), c2]).loc[order]
+        changed |= set(c2.index)
     out = []
     for cid, row in cat.iterrows():      # catalogue order = sheet order (F01 ...): a new check at the end never renumbers the others
         d = defs.pop(cid, None) or CheckDef(cid, row.get("applies_to", "ALL"), row.get("short_name", cid), "")
@@ -146,6 +169,8 @@ def load_checks(cfg: Path = CFG) -> tuple[str, list[CheckDef]]:
     for d in defs.values():              # a check in the SQL but not yet in the catalogue still runs
         d.meta = {"priority": "Medium", "area": "Other", "short_name": d.title, "finding": d.title}
         out.append(d)
+    for d in out:
+        d.meta["check_set"] = entity.upper() if own and d.cid in changed else "COMMON"
     return view_sql, out
 
 
@@ -263,7 +288,7 @@ class IARunner:
             return
         P(0.20, "Building the audit tables")
         self._build_tables()
-        view_sql, checks = load_checks(self.cfg_dir)
+        view_sql, checks = load_checks(self.cfg_dir, self.res.entity)
         con.execute(view_sql)
         self._gate_groups()
         out = self._out_dir()
@@ -790,6 +815,9 @@ class Report:
         deep = lambda v: sub(v) if isinstance(v, str) else ([deep(x) for x in v] if isinstance(v, list) else v)  # noqa: E731
         gp = Path(self.run.cfg_dir) / "check_guide.json"
         raw = json.loads(gp.read_text(encoding="utf-8")) if gp.exists() else {}
+        own = entity_dir(Path(self.run.cfg_dir), self.run.res.entity)
+        if own and (own / "check_guide.json").exists():      # the company's own guides replace or add to the common ones
+            raw.update(json.loads((own / "check_guide.json").read_text(encoding="utf-8")))
         self.guide = {k: {f: deep(v) for f, v in g.items()} for k, g in raw.items() if not k.startswith("_")}
         for c in self.checks:
             c.meta = {k: (sub(v) if isinstance(v, str) and k not in ("population_sql",) else v) for k, v in c.meta.items()}
