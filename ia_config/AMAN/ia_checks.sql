@@ -114,7 +114,7 @@ from v_lines l left join o using(guid) cross join thr t where l.vclass='JOURNAL'
 -- @check JV5 | AMAN | Reference knock-off journals on one party
 -- New for Aman, from GRN's remark on F11. One line per party: how many knock-off journals, their value, and how many have no
 -- narration. Nothing listed here changes any balance. The risk is in the ageing: a knock-off decides which bills show as paid.
-select max(l.vdate), 'Journal', count(distinct l.guid)||' journals', l.ledger, l.ledger, null, round(sum(l.debit),2),
+select max(l.vdate), 'Journal', count(distinct l.guid)||' journal'||case when count(distinct l.guid)=1 then '' else 's' end, l.ledger, l.ledger, null, round(sum(l.debit),2),
   count(distinct l.guid)||' knock-off journal'||case when count(distinct l.guid)=1 then '' else 's' end||' on this ledger, total '||round(sum(l.debit),2)||
   '; '||count(distinct case when trim(l.narration)='' then l.guid end)||' with no narration. Largest: '||
   arg_max(l.vno, l.debit)||' of '||strftime(arg_max(l.vdate, l.debit),'%d-%m-%Y')||', '||round(max(l.debit),2)||'.'
