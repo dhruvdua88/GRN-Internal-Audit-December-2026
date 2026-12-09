@@ -1,5 +1,5 @@
 entity,journal_min,rate_tol_pct,roundoff_max,high_margin_pct,roundoff_list_min,journal_pick,small_floor,contract_diff_min,idle_balance_min,clearing_credit_min,materiality_pct,sd1_months_back,sd1_months_ahead
 AMAN,100000,5,5,50,500,25,100,1000,10000,1000,1.0,8,9
-DMCC,5000,5,1,50,20,25,5,50,500,50,1.0,8,9
-INC,1500,5,1,50,5,25,2,15,150,15,1.0,8,9
+DMCC,5000,5,1,50,20,25,5,50,500,50,1.0,8,12
+INC,1500,5,1,50,5,25,2,15,150,15,1.0,8,12
 DEFAULT,5000,5,1,50,20,25,5,50,500,50,1.0,8,9
