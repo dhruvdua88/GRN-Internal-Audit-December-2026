@@ -14,11 +14,11 @@
 create or replace temp table aman_knockoff as
 select guid from v_lines where vclass='JOURNAL' group by guid having count(distinct ledger)=1 and abs(sum(amount)) < 0.01;
 
--- A settlement journal whose only line outside the parties is the exchange difference (a supplier paid by card, with the
--- realised gain or loss). GRN treats the exchange line as system-made.
+-- An exchange-difference journal: one party ledger against the exchange gain or loss ledger and nothing else. GRN treats
+-- these as system-made. A journal that also moves an amount from one party to another is not one of these.
 create or replace temp table aman_fx_settlement as
 select guid from v_lines where vclass='JOURNAL' group by guid
-having bool_or(cls='FX') and bool_and(cls in ('FX','DEBTOR','CREDITOR','BANK_CASH'));
+having bool_or(cls='FX') and bool_and(cls in ('FX','DEBTOR','CREDITOR')) and count(distinct ledger) filter (where cls <> 'FX') = 1;
 
 -- @check BC2 | AMAN | Supplier booking live but no live customer invoice
 -- GRN remark (F02): "DN is manually updated under DN/2627/IND/256 on 24.09 ... BID was not in the DN voucher, now updated."
@@ -48,9 +48,12 @@ where n_purchase_live - n_dn > 0 and -supplier_cost_live > (select small_floor f
 -- @check BP3 | AMAN | Trading income or cost with no booking reference
 -- GRN remark (F08): "Each sales and purchase transaction must include a BID number, except for miscellaneous sales raised for
 -- integrations or other miscellaneous services." The list is unchanged; each line now says where it stands against that rule.
+-- A line on SALES MISC counts as the allowed exception only when its narration names a service; the ledger name alone is not enough.
 select vdate, vtype, vno, party, ledger, null, amount,
-  case when regexp_matches(ledger, '(?i)^sales\s+misc') then
-         'Allowed by GRN''s rule (miscellaneous sale). Confirm it is an integration or other miscellaneous service and not a hotel booking.'
+  case when regexp_matches(ledger, '(?i)^sales\s+misc') and regexp_matches(narration, '(?i)integration|platform|commission|\borc\b|support|\bapi\b|\bfees?\b|subscription') then
+         'Allowed by GRN''s rule (miscellaneous sale): the narration names the service.'
+       when regexp_matches(ledger, '(?i)^sales\s+misc') then
+         'RESULT: Miscellaneous sale with no service named in the narration. GRN''s rule allows it only for integrations or other miscellaneous services: say what was sold.'
        when vclass = 'JOURNAL' then
          'Journal on a trading ledger (commission, provision or rounding): no booking number is expected. Agree it to its working.'
        else 'RESULT: Breaks GRN''s own rule - a sale or purchase entry with no BID. Write the booking number in the voucher.' end||
@@ -85,7 +88,7 @@ from p where rn <= journal_pick;
 
 -- @check JV2 | AMAN | Journals with no narration
 -- GRN remark (F12): narration can be made compulsory for journals, "excluding system-generated FX gain/loss entries".
--- Reference knock-offs (JV5) and exchange-difference settlement journals are left out, so this list is the journals a person
+-- Reference knock-offs (JV5) and exchange-difference journals (one party against the exchange ledger) are left out, so this list is the journals a person
 -- wrote, between two ledgers, with no explanation.
 select vdate, vtype, vno, party, null, booking_key, total_dr, 'No narration'
 from v_vouchers where vclass='JOURNAL' and trim(narration)=''

@@ -29,7 +29,7 @@ LEDGERS = [("SALES WEB ONLINE", "Sales Accounts", "Sales Accounts"), ("SALES MIS
            ("Agent A", "Sundry Debtors", "Sundry Debtors"), ("Agent B", "Sundry Debtors", "Sundry Debtors"),
            ("Hotel Supplier", "Sundry Creditors", "Sundry Creditors"), ("COGNI CORE OU", "Sundry Creditors", "Sundry Creditors"),
            ("CITI BANK CARD", "Sundry Creditors", "Sundry Creditors"), ("COMMISSION PROVISION", "Sundry Creditors", "Sundry Creditors"),
-           ("Office Rent", "Indirect Expenses", "Indirect Expenses"),
+           ("Office Rent", "Indirect Expenses", "Indirect Expenses"), ("Realized Exchange Gain/(Loss)", "Indirect Expenses", "Indirect Expenses"),
            ("DOMAIN & SUBSCRIPTION CHARGES", "Indirect Expenses", "Indirect Expenses"), ("Bank", "Bank Accounts", "Bank Accounts")]
 
 
@@ -55,6 +55,12 @@ def make(tmp: Path, co: str) -> Path:
     v(4, d2, "Debit Note", "DN/256", "Hotel Supplier", "DN/256 PUR/9 20-SEP-2026 22-SEP-2026 Mr.Y", [("Hotel Supplier", -127268.03), ("PURCHASE ONLINE", 127268.03)])
     # a miscellaneous sale with no booking number (allowed by GRN's rule)
     v(5, d2, "Sales", "OTH/1", "Agent B", "integration fee for the month", [("Agent B", -5000.0), ("SALES MISC", 5000.0)])
+    # a miscellaneous sale that names no service: the ledger name alone does not make it the allowed exception
+    v(12, d2, "Sales", "OTH/2", "Agent B", "SALES MISC INV RAISED Q2 FY 26-27 OTH/2", [("Agent B", -150000.0), ("SALES MISC", 150000.0)])
+    # a transfer from one supplier to another with an exchange loss and no narration: a person's entry, so it stays a finding
+    v(13, d2, "Journal", "J4", "Hotel Supplier", "", [("Hotel Supplier", -700000.0), ("COGNI CORE OU", 690000.0), ("Realized Exchange Gain/(Loss)", 10000.0)])
+    # one party against the exchange ledger with no narration: GRN treats it as system-made
+    v(14, d2, "Journal", "J5", "Hotel Supplier", "", [("Hotel Supplier", -5000.0), ("Realized Exchange Gain/(Loss)", 5000.0)])
     # a reference knock-off: one ledger, nets to nil, no narration, large
     v(6, d2, "Journal", "K1", "Agent A", "", [("Agent A", -900000.0), ("Agent A", 900000.0)])
     # a journal between two ledgers with no narration, large
@@ -148,7 +154,7 @@ def test_aman_changes_from_grn_remarks_08_dec_2026(tmp_path, monkeypatch):
     k = of(ex, "JV5")
     assert len(k) == 1 and k.iloc[0].party == "Agent A" and k.iloc[0].amount == 900000.0 and "1 with no narration" in k.iloc[0].detail
     # F12 / JV2: the knock-off is not a no-narration finding, the two-ledger journal is
-    assert set(of(ex, "JV2").vno) == {"J1"}
+    assert set(of(ex, "JV2").vno) == {"J1", "J4"}, "the knock-off and the one-party exchange journal are left out; the transfer is not"
     # F13 / JV3: the other side is named, and a card statement posting is told apart from a provision
     j = of(ex, "JV3").set_index("vno").detail
     assert j["J2"].startswith("Card statement posting, not a provision.") and "Other side: CITI BANK CARD" in j["J2"]
@@ -159,6 +165,7 @@ def test_aman_changes_from_grn_remarks_08_dec_2026(tmp_path, monkeypatch):
     # F08 / BP3: marked against GRN's own rule
     p = of(ex, "BP3").set_index("vno").detail
     assert p["OTH/1"].startswith("Allowed by GRN's rule") and p["DN/256"].startswith("RESULT: Breaks GRN's own rule")
+    assert p["OTH/2"].startswith("RESULT: Miscellaneous sale with no service named")
     # F27 / TX6: no reverse charge in the file; paid on 1 October, so due in the October return
     t = of(ex, "TX6")
     assert list(t.vno) == ["COGNI"] and t.iloc[0].amount == 65862.0
@@ -171,7 +178,7 @@ def test_same_day_book_as_dmcc_gets_the_common_checks(tmp_path, monkeypatch):
     assert res.entity == "DMCC"
     assert of(ex, "JV5").empty and of(ex, "TX6").empty
     assert {"K1", "J1"} <= set(of(ex, "JV1").vno), "the common check still picks the knock-off"
-    assert set(of(ex, "JV2").vno) == {"K1", "J1"}
+    assert set(of(ex, "JV2").vno) == {"K1", "J1", "J4", "J5"}
     assert set(of(ex, "JV3").detail.str[:10]) == {"Narration:"}
     assert "Debit note found" not in of(ex, "BC2").iloc[0].detail
     assert set(of(ex, "BP3").detail) == {"No GRN / BID / invoice reference in the narration"}
