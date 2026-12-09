@@ -25,7 +25,7 @@
 -- Adapted: stay-date styles. The first date in the narration is the check-in. Styles seen in the day books: "07-SEP-2026" (DMCC own series),
 -- "10-Jun-27" / "6-Sep-26" (INTL series: most DMCC vouchers), "09/Jul/26", "9 Jul 26" and "9/16/2026" (DXB series, month first).
 create or replace temp macro checkin_of(n) as coalesce(
-    try_strptime(regexp_extract(n, '([0-9]{2}-[A-Za-z]{3}-[0-9]{4})', 1), '%d-%b-%Y'),
+    try_strptime(regexp_extract(n, '([0-9]{2}-[A-Za-z]{3}-[0-9]{4})(?:[^0-9]|$)', 1), '%d-%b-%Y'),
     try_strptime(regexp_extract(n, '(?:^|[^0-9])([0-9]{1,2}-[A-Za-z]{3}-[0-9]{2})(?:[^0-9]|$)', 1), '%d-%b-%y'),
     try_strptime(regexp_extract(n, '([0-9]{2}/[A-Za-z]{3}/[0-9]{2})', 1), '%d/%b/%y'),
     try_strptime(regexp_extract(n, '([0-9]{1,2} [A-Za-z]{3} [0-9]{2})(?:[^0-9]|$)', 1), '%d %b %y'),
@@ -270,13 +270,23 @@ from v_booking_pl left join tr using(booking_key)
 where n_purchase_live - n_dn > 0 and -supplier_cost_live > (select small_floor from thr) and revenue < 0.01*(-supplier_cost_live);
 
 -- @check BC3 | ALL | A cancellation recorded on one side only
-with b as (select p.*, t.small_floor fl from v_booking_pl p cross join thr t)
+with b as (select p.*, t.small_floor fl from v_booking_pl p cross join thr t),
+-- where the booking stands over the whole file, not only the period: a cancellation whose other side is dated in another month is
+-- timing, and an invoice left standing after the supplier refunded in full is the F01 case whatever month the invoice is dated
+wf as (select k.booking_key,
+    sum(case when lower(m.primary_group)='sales accounts' then l.amount else 0 end) rev_all,
+    sum(case when lower(m.primary_group)='purchase accounts' then l.amount else 0 end) cost_all
+  from booking_tok k join (select distinct tok, guid from ref_tok) t using(tok) join lines_all l on l.guid=t.guid join ledgers m on m.ledger=l.ledger group by 1)
 select first_date, 'Booking', booking_key, customer, supplier, booking_key, revenue+supplier_cost,
+  case when wf.booking_key is null then ''
+       when abs(wf.rev_all)<=fl and abs(wf.cost_all)<=fl then 'RESULT: Over the whole file both sides are cancelled (the other side is dated outside the period): timing, nothing to do. '
+       when wf.rev_all>fl and -wf.cost_all < 0.01*wf.rev_all then 'RESULT: Over the whole file the customer invoice of '||round(wf.rev_all,2)||' still stands and the supplier has refunded in full, with no credit note up to '||strftime((select max(vdate) from lines_all),'%d-%m-%Y')||': the same case as "Billed-no supplier". Check the customer''s cancellation terms; a credit note may be owed. '
+       else '' end||
   case when n_cn>0 and revenue<=fl and -supplier_cost>fl then 'Customer cancelled ('||n_cn||' credit note), but supplier cost of '||round(-supplier_cost,2)||' is still live'
        when n_cn>0 and n_sale>0 and revenue>fl and n_dn+n_claim=0 then 'Customer partly refunded ('||n_cn||' credit note), nothing recovered from the supplier'
        when n_sale=0 and n_purchase=0 and n_cn>0 then 'Only a customer credit note in the period ('||round(revenue,2)||'); no supplier debit note in the period'
        else 'Only a supplier debit note or claim in the period ('||round(supplier_cost,2)||'); no customer credit note in the period' end
-from b where (
+from b left join wf using(booking_key) where (
      (n_cn>0 and revenue<=fl and -supplier_cost>fl)
   or (n_cn>0 and n_sale>0 and revenue>fl and n_dn+n_claim=0)
   or (n_sale=0 and n_purchase=0 and n_cn>0 and n_dn+n_claim=0 and abs(revenue)>fl)
@@ -422,16 +432,30 @@ r as (select vtype, pfx, min(n) lo, max(n) hi, case when min(w)=max(w) then max(
   from s where n is not null and pfx like '%/%' group by all having count(*)>=4 and max(n)-min(n) < 5*count(distinct n)+1000),
 g as (select r.vtype, r.pfx, r.w, r.lo, r.hi, r.used, x.n from r, range(r.lo, r.hi+1) x(n)),
 m as (select g.vtype, g.pfx, g.w, g.lo, g.hi, g.used, g.n, g.n - row_number() over (partition by g.vtype, g.pfx order by g.n) grp
-  from g left join s on s.pfx=g.pfx and s.n=g.n and s.vtype=g.vtype where s.n is null)
-select null, vtype, pfx||padn(min(n), any_value(w))||
-    case when count(*)>1 then ' to '||pfx||padn(max(n), any_value(w)) else '' end, null, null, null, null,
-  count(*)||case when count(*)=1 then ' number' else ' numbers in a row' end||' missing in series '||pfx||'. The period uses '||any_value(used)||' numbers of this series, from '||
-    padn(any_value(lo), any_value(w))||' to '||padn(any_value(hi), any_value(w))||
-    '. Look the number up in Tally without a date filter: it may be dated outside the period.'
-from m group by vtype, pfx, grp order by vtype, pfx, min(n);
+  from g left join s on s.pfx=g.pfx and s.n=g.n and s.vtype=g.vtype where s.n is null),
+q as (select vtype, pfx, count(*) miss, any_value(hi)-any_value(lo)+1 span from m group by vtype, pfx),
+-- the missing numbers are looked up in the whole file (any date, any voucher type) so the reader does not have to
+e as (select m.vtype, m.pfx, count(distinct m.n) found from m join (select distinct vno from lines_all) a on a.vno = m.pfx||padn(m.n, m.w) group by 1, 2),
+sparse as (select q.vtype, q.pfx from q where q.miss >= 20 and q.miss > 0.2*q.span)
+select vdate, vtype, vno, party, ledger, bk, amount, detail from (
+select null vdate, m.vtype, m.pfx||padn(min(m.n), any_value(m.w))||
+    case when count(*)>1 then ' to '||m.pfx||padn(max(m.n), any_value(m.w)) else '' end vno, null party, null ledger, null bk, null amount,
+  count(*)||case when count(*)=1 then ' number' else ' numbers in a row' end||' missing in series '||m.pfx||'. The period uses '||any_value(m.used)||' numbers of this series, from '||
+    padn(any_value(m.lo), any_value(m.w))||' to '||padn(any_value(m.hi), any_value(m.w))||
+    '. Look the number up in Tally without a date filter: it may be dated outside the period.' detail, m.pfx o1, min(m.n) o2
+from m where (m.vtype, m.pfx) not in (select vtype, pfx from sparse) group by m.vtype, m.pfx, m.grp
+union all
+select null, q.vtype, q.pfx||padn(any_value(m.lo), any_value(m.w))||' to '||q.pfx||padn(any_value(m.hi), any_value(m.w)), null, null, null, null,
+  'RESULT: '||q.miss||' of the '||q.span||' numbers of series '||q.pfx||' between the first and the last used in the period are not in the books (the period uses '||any_value(m.used)||
+  '). '||case when coalesce(any_value(e.found),0)=0 then 'None of them is anywhere in the file under any date or voucher type'
+              else any_value(e.found)||' of them are in the file under another date or voucher type' end||
+  ' (file searched up to '||strftime((select max(vdate) from lines_all),'%d-%m-%Y')||'). So many gaps cannot be a few deleted vouchers. '||
+  'Ask what uses those numbers and get the portal''s register for the series.', q.pfx, 0
+from q join m using(vtype, pfx) left join e using(vtype, pfx) where (q.vtype, q.pfx) in (select vtype, pfx from sparse) group by q.vtype, q.pfx, q.miss, q.span
+) order by vtype, o1, o2;
 
 -- @check NS2 | ALL | Same voucher number used twice within a voucher type
-select vdate, vtype, vno, party, null, booking_key, net, 'Voucher number appears '||cnt||' times'
+select vdate, vtype, vno, party, null, booking_key, total_dr, 'Voucher number appears '||cnt||' times'
 from (select *, count(*) over (partition by vtype, vno) cnt from v_vouchers where coalesce(trim(vno),'')<>'') where cnt > 1;
 
 -- @check SD1 | ALL | Check-in date far outside the audit period

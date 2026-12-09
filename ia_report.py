@@ -153,7 +153,8 @@ def load_checks(cfg: Path = CFG, entity: str | None = None) -> tuple[str, list[C
     changed: set[str] = set()
     if own and (own / "ia_checks.sql").exists():
         v2, d2 = _split_checks((own / "ia_checks.sql").read_text(encoding="utf-8"))
-        view_sql += "\n" + v2
+        if v2.strip():
+            view_sql += "\n" + v2
         defs.update(d2)
         changed |= set(d2)
     if own and (own / "checks.csv").exists():

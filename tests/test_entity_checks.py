@@ -1,7 +1,8 @@
 """Tests for the per-company check sets (ia_config/AMAN, ia_config/DMCC, ia_config/INC).
 
 The common checks run for every company. A company folder can replace a check or add one for that company only. These tests
-hold two things: DMCC and INC still run the common set unchanged, and the Aman changes made from GRN's remarks of 08-12-2026 work.
+hold three things: a company with no folder runs the common set unchanged, each company folder changes only the checks it names,
+and the Aman changes made from GRN's remarks of 08-12-2026 work.
 Run:  .venv\\Scripts\\python -m pytest -q tests/test_entity_checks.py
 """
 import json
@@ -22,13 +23,14 @@ CONFIG = APP / "subsidiaries.yaml"
 CFG = APP / "ia_config"
 DMC = "59b9cb5c-0f2d-44f7-b12d-6a2dfb6d7be6"
 AMAN = "2aea17d5-b099-4821-b5a0-aa7a9b54e4a2"
-AMAN_CHANGED = {"BC2", "BP3", "JV1", "JV2", "JV3", "TX6"}
+AMAN_CHANGED = {"BC2", "BP3", "DP1", "JV1", "JV2", "JV3", "TX6"}
+OWN = {"DMCC": {"BP3"}, "INC": {"DP1", "JV3"}}
 AMAN_NEW = {"JV5"}
 
 LEDGERS = [("SALES WEB ONLINE", "Sales Accounts", "Sales Accounts"), ("SALES MISC", "Sales Accounts", "Sales Accounts"),
            ("PURCHASE ONLINE", "Purchase Accounts", "Purchase Accounts"),
            ("Agent A", "Sundry Debtors", "Sundry Debtors"), ("Agent B", "Sundry Debtors", "Sundry Debtors"),
-           ("Hotel Supplier", "Sundry Creditors", "Sundry Creditors"), ("COGNI CORE OU", "Sundry Creditors", "Sundry Creditors"),
+           ("Hotel Supplier", "Sundry Creditors", "Sundry Creditors"), ("Roibos - GBP", "Sundry Creditors", "Sundry Creditors"), ("COGNI CORE OU", "Sundry Creditors", "Sundry Creditors"),
            ("CITI BANK CARD", "Sundry Creditors", "Sundry Creditors"), ("COMMISSION PROVISION", "Sundry Creditors", "Sundry Creditors"),
            ("Office Rent", "Indirect Expenses", "Indirect Expenses"), ("Realized Exchange Gain/(Loss)", "Indirect Expenses", "Indirect Expenses"),
            ("DOMAIN & SUBSCRIPTION CHARGES", "Indirect Expenses", "Indirect Expenses"), ("Bank", "Bank Accounts", "Bank Accounts")]
@@ -38,30 +40,35 @@ def make(tmp: Path, co: str) -> Path:
     """Sep and Oct 2026 day book for one company; the audit is run on September."""
     rows, k = [], 0
 
-    def v(n, d, vt, vno, party, narr, legs):
+    def v(n, d, vt, vno, party, narr, legs, ccy=None):
         nonlocal k
         for led, amt in legs:
             k += 1
             rows.append(dict(source_file="Daybook.txt", period_from=date(2026, 9, 1), voucher_date=d, voucher_type=vt, voucher_no=vno,
                              reference=vno, party=party, narration=narr, voucher_guid=f"{co}-{n:08x}", ledger=led,
                              dr_cr="Dr" if amt < 0 else "Cr", debit=-amt if amt < 0 else None, credit=amt if amt > 0 else None,
-                             amount=amt, fc_currency=None, fc_amount=amt, line_no=k))
+                             amount=amt, fc_currency=ccy if led == party else None, fc_amount=amt / 100 if ccy and led == party else amt, line_no=k))
 
     d1, d2, d30, o1 = date(2026, 9, 1), date(2026, 9, 2), date(2026, 9, 30), date(2026, 10, 1)
     # a normal booking
     v(1, d1, "Online Booking", "INV/101", "Agent A", "INV/101 Mr.X 07-SEP-2026 09-SEP-2026 GRN-2609-1001", [("Agent A", -1000.0), ("SALES WEB ONLINE", 1000.0)])
     v(2, d1, "Online Purchase", "PUR/1", "Hotel Supplier", "INV/101 PUR/1 Mr.X 07-SEP-2026 09-SEP-2026 GRN-2609-1001", [("PURCHASE ONLINE", -900.0), ("Hotel Supplier", 900.0)])
     # a purchase with no sale, reversed by a debit note that carries no booking number (GRN's F02 case)
-    v(3, d1, "Online Purchase", "PUR/9", "Hotel Supplier", "INV/109 PUR/9 Mr.Y 20-SEP-2026 22-SEP-2026 GRN-2609-3001", [("PURCHASE ONLINE", -127268.03), ("Hotel Supplier", 127268.03)])
-    v(4, d2, "Debit Note", "DN/256", "Hotel Supplier", "DN/256 PUR/9 20-SEP-2026 22-SEP-2026 Mr.Y", [("Hotel Supplier", -127268.03), ("PURCHASE ONLINE", 127268.03)])
+    v(3, d1, "Online Purchase", "PUR/2627/IND/9", "Hotel Supplier", "INV/109 PUR/2627/IND/9 Mr.Y 20-SEP-2026 22-SEP-2026 GRN-2609-3001", [("PURCHASE ONLINE", -127268.03), ("Hotel Supplier", 127268.03)])
+    v(4, d2, "Debit Note", "DN/256", "Hotel Supplier", "DN/256 PUR/2627/IND/9 20-SEP-2026 22-SEP-2026 Mr.Y", [("Hotel Supplier", -127268.03), ("PURCHASE ONLINE", 127268.03)])
     # a miscellaneous sale with no booking number (allowed by GRN's rule)
     v(5, d2, "Sales", "OTH/1", "Agent B", "integration fee for the month", [("Agent B", -5000.0), ("SALES MISC", 5000.0)])
     # a miscellaneous sale that names no service: the ledger name alone does not make it the allowed exception
     v(12, d2, "Sales", "OTH/2", "Agent B", "SALES MISC INV RAISED Q2 FY 26-27 OTH/2", [("Agent B", -150000.0), ("SALES MISC", 150000.0)])
     # a transfer from one supplier to another with an exchange loss and no narration: a person's entry, so it stays a finding
     v(13, d2, "Journal", "J4", "Hotel Supplier", "", [("Hotel Supplier", -700000.0), ("COGNI CORE OU", 690000.0), ("Realized Exchange Gain/(Loss)", 10000.0)])
-    # one party against the exchange ledger with no narration: GRN treats it as system-made
-    v(14, d2, "Journal", "J5", "Hotel Supplier", "", [("Hotel Supplier", -5000.0), ("Realized Exchange Gain/(Loss)", 5000.0)])
+    # one foreign-currency party against the exchange ledger with no narration: GRN treats it as system-made
+    v(14, d2, "Journal", "J5", "Roibos - GBP", "", [("Roibos - GBP", -5000.0), ("Realized Exchange Gain/(Loss)", 5000.0)], ccy="GBP")
+    # the same entry on a rupee ledger cannot be an exchange difference: it is a write-off through the exchange ledger
+    v(15, d2, "Journal", "J6", "Hotel Supplier", "", [("Hotel Supplier", -5000.0), ("Realized Exchange Gain/(Loss)", 5000.0)])
+    # one bank payment entered twice under one voucher number, in Aman's bank narration layout (date, text, bank reference, amount)
+    for n_ in (16, 17):
+        v(n_, d2, "Payment", "PAY/7", "Hotel Supplier", "02-09-2026\tNEFT O/W-HOTEL SUPPLIER\tYESCX62480007389\t100,000.00", [("Hotel Supplier", -100000.0), ("Bank", 100000.0)])
     # a reference knock-off: one ledger, nets to nil, no narration, large
     v(6, d2, "Journal", "K1", "Agent A", "", [("Agent A", -900000.0), ("Agent A", 900000.0)])
     # a journal between two ledgers with no narration, large
@@ -117,15 +124,18 @@ def test_common_set_is_unchanged_without_a_company():
 
 
 @pytest.mark.parametrize("entity", ["DMCC", "INC", "DEFAULT", ""])
-def test_dmcc_and_inc_run_the_common_checks_exactly(entity):
-    """Each company has its own folder, and nothing in the DMCC and INC folders changes a check yet."""
+def test_dmcc_and_inc_change_only_the_checks_they_name(entity):
+    """DMCC and INC replace a few checks (review of 09-12-2026); every other check, and the order, is the common one."""
     v0, base = load_checks()
     v1, own = load_checks(CFG, entity)
-    assert v0 == v1
-    assert [(c.cid, c.applies, c.sql, {k: x for k, x in c.meta.items()}) for c in base] == \
-           [(c.cid, c.applies, c.sql, {k: x for k, x in c.meta.items()}) for c in own]
-    if entity in ("DMCC", "INC"):
-        assert (CFG / entity / "README.md").exists() and not (CFG / entity / "ia_checks.sql").exists()
+    assert v0 == v1 and [c.cid for c in base] == [c.cid for c in own]
+    changed = {b.cid for b, o in zip(base, own) if b.sql != o.sql}
+    assert changed == OWN.get(entity, set())
+    assert {o.cid for o in own if o.meta["check_set"] != "COMMON"} == changed
+    for b, o in zip(base, own):
+        assert {k: x for k, x in b.meta.items() if k != "check_set"} == {k: x for k, x in o.meta.items() if k != "check_set"}, "the catalogue text is common"
+    if entity in OWN:
+        assert (CFG / entity / "README.md").exists() and (CFG / entity / "ia_checks.sql").exists()
 
 
 def test_aman_replaces_and_adds_checks_and_keeps_the_order():
@@ -155,14 +165,14 @@ def test_aman_changes_from_grn_remarks_08_dec_2026(tmp_path, monkeypatch):
     k = of(ex, "JV5")
     assert len(k) == 1 and k.iloc[0].party == "Agent A" and k.iloc[0].amount == 900000.0 and "1 with no narration" in k.iloc[0].detail
     # F12 / JV2: the knock-off is not a no-narration finding, the two-ledger journal is
-    assert set(of(ex, "JV2").vno) == {"J1", "J4"}, "the knock-off and the one-party exchange journal are left out; the transfer is not"
+    assert set(of(ex, "JV2").vno) == {"J1", "J4", "J6"}, "the knock-off and the foreign-currency exchange journal are left out; the transfer and the rupee write-off are not"
     # F13 / JV3: the other side is named, and a card statement posting is told apart from a provision
     j = of(ex, "JV3").set_index("vno").detail
     assert j["J2"].startswith("Card statement posting, not a provision.") and "Other side: CITI BANK CARD" in j["J2"]
     assert j["J3"].startswith("RESULT: Provision.")
     # F02 / BC2: the debit note with no booking number is found and named
     b = of(ex, "BC2")
-    assert list(b.booking_key) == ["GRN-2609-3001"] and "Debit note found with no booking number - DN/256 of 02-09-2026" in b.iloc[0].detail
+    assert list(b.booking_key) == ["GRN-2609-3001"] and "RESULT: Debit note DN/256 of 02-09-2026 reverses purchase PUR/2627/IND/9 of 01-09-2026 of this booking but carries no booking number" in b.iloc[0].detail
     # F08 / BP3: marked against GRN's own rule
     p = of(ex, "BP3").set_index("vno").detail
     assert p["OTH/1"].startswith("Allowed by GRN's rule") and p["DN/256"].startswith("RESULT: Breaks GRN's own rule")
@@ -170,8 +180,13 @@ def test_aman_changes_from_grn_remarks_08_dec_2026(tmp_path, monkeypatch):
     # F27 / TX6: no reverse charge in the file; paid on 1 October, so due in the October return
     t = of(ex, "TX6")
     assert list(t.vno) == ["COGNI"] and t.iloc[0].amount == 65862.0
-    assert "No reverse-charge entry for this payee in the file after the bill (entries up to 01-10-2026)" in t.iloc[0].detail
-    assert "Paid on 01-10-2026, so the tax falls due in the return for Oct-2026." in t.iloc[0].detail
+    assert "The file holds no reverse-charge IGST posting for any supplier after 30-09-2026" in t.iloc[0].detail and "obtain the voucher" in t.iloc[0].detail
+    assert "Paid on 01-10-2026, after the period, so the tax falls due in the return for Oct-2026: not late in this period" in t.iloc[0].detail
+    # F45 / DP1: Aman's bank narration layout is read, so the payment entered twice is found; the same number used twice is listed with its value
+    d = of(ex, "DP1")
+    assert len(d) == 2 and set(d.vno) == {"PAY/7"} and "YESCX62480007389" in d.iloc[0].detail
+    n2 = of(ex, "NS2")
+    assert len(n2) == 2 and set(n2.amount) == {100000.0}, "a number used twice is a finding with its value, not a zero-value item"
     # the report itself: the knock-off list is information, so it is not a top finding, and the large-journal count leaves knock-offs out
     wb = openpyxl.load_workbook(res.excel)
     top = [[c for c in row] for row in wb["Top findings"].iter_rows(values_only=True)]
@@ -188,7 +203,9 @@ def test_same_day_book_as_dmcc_gets_the_common_checks(tmp_path, monkeypatch):
     assert res.entity == "DMCC"
     assert of(ex, "JV5").empty and of(ex, "TX6").empty
     assert {"K1", "J1"} <= set(of(ex, "JV1").vno), "the common check still picks the knock-off"
-    assert set(of(ex, "JV2").vno) == {"K1", "J1", "J4", "J5"}
+    assert set(of(ex, "JV2").vno) == {"K1", "J1", "J4", "J5", "J6"}
+    assert of(ex, "DP1").empty, "the common pattern does not read Aman's bank layout"
+    assert len(of(ex, "NS2")) == 2
     assert set(of(ex, "JV3").detail.str[:10]) == {"Narration:"}
     assert "Debit note found" not in of(ex, "BC2").iloc[0].detail
     assert set(of(ex, "BP3").detail) == {"No GRN / BID / invoice reference in the narration"}

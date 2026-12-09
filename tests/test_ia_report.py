@@ -243,8 +243,24 @@ def test_missing_numbers_keep_their_leading_zeros(tmp_path):
     con.execute("create table v_vouchers as select * from (values "
                 + ", ".join(f"('Hotel-CN', 'CREDIT_NOTE', 'CN/26-27/INTL/{n:06d}')" for n in (3043, 3044, 3047, 3048)) + ") t(vtype, vclass, vno)")
     con.execute("create macro padn(n, w) as lpad(n::varchar, greatest(w, length(n::varchar))::int, '0')")
+    con.execute("create table lines_all as select vno, date '2026-10-31' vdate from v_vouchers")
     df = con.execute({c.cid: c for c in checks}["NS1"].sql).df()
     assert list(df.iloc[:, 2]) == ["CN/26-27/INTL/003045 to CN/26-27/INTL/003046"]
+
+
+def test_a_series_with_most_numbers_missing_is_one_line(tmp_path):
+    """A series where the books hold a minority of the numbers is one finding, not one line per gap."""
+    import duckdb
+    view, checks = load_checks()
+    con = duckdb.connect()
+    used = list(range(1000, 1200, 5))                                   # 40 used, 156 missing between the first and the last
+    con.execute("create table v_vouchers as select * from (values "
+                + ", ".join(f"('Hotel-CN', 'CREDIT_NOTE', 'CN/26-27/US/{n:06d}')" for n in used) + ") t(vtype, vclass, vno)")
+    con.execute("create macro padn(n, w) as lpad(n::varchar, greatest(w, length(n::varchar))::int, '0')")
+    con.execute("create table lines_all as select vno, date '2026-10-31' vdate from v_vouchers union all select 'CN/26-27/US/001001', date '2026-10-02'")
+    df = con.execute({c.cid: c for c in checks}["NS1"].sql).df()
+    assert len(df) == 1 and df.iloc[0, 2] == "CN/26-27/US/001000 to CN/26-27/US/001195"
+    assert df.iloc[0, 7].startswith("RESULT: 156 of the 196 numbers of series CN/26-27/US/") and "1 of them are in the file under another date" in df.iloc[0, 7]
 
 
 def test_missing_file_fails(tmp_path):
